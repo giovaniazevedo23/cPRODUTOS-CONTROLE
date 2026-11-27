@@ -901,102 +901,108 @@ function App() {
   };
 
   if (!customerInfo) {
+      const insideApp = isRunningInAndroidApp();
       return (
-        <div style={{ position: "fixed", top: 0, left: 0, width: "100vw", height: "100vh", backgroundColor: "#fff", zIndex: 9999 }}>
-          <div className="responsive-admin-login-wrapper" style={{ padding: 0, backgroundColor: "#fff", maxWidth: "100vw", borderRadius: 0, border: "none" }}>
+        <div className={`login-page-shell ${insideApp ? 'is-android-app' : ''}`}>
+          <div className="responsive-admin-login-wrapper">
             <div className="responsive-admin-login-form-container">
-              <div className="responsive-admin-login-brand">
-                <img src={logo} alt="Logo" style={{ height: '70px', width: '70px', borderRadius: '16px', boxShadow: '0 4px 10px rgba(0,0,0,0.1)' }} />
-                <h2 style={{ marginTop: '1rem', color: 'var(--text-primary)', fontSize: '1.8rem' }}>Bem-vindo à Loja</h2>
-                <p style={{ color: 'var(--text-secondary)', fontSize: '0.9rem', marginTop: '0.5rem' }}>Identifique-se para acessar o catálogo de produtos.</p>
-              </div>
-  
-              <div style={{ display: 'flex', gap: '1rem', marginBottom: '2rem' }}>
-                <button 
-                  type="button" 
-                  className={loginMode === 'login' ? 'btn-primary' : 'btn-secondary'} 
-                  style={{ flex: 1, padding: '0.75rem', fontWeight: 'bold' }} 
-                  onClick={() => setLoginMode('login')}
-                >
-                  Já sou cliente
-                </button>
-                <button 
-                  type="button" 
-                  className={loginMode === 'register' ? 'btn-primary' : 'btn-secondary'} 
-                  style={{ flex: 1, padding: '0.75rem', fontWeight: 'bold' }} 
-                  onClick={() => setLoginMode('register')}
-                >
-                  Criar Conta
-                </button>
-              </div>
-  
-              <form onSubmit={handleLogin}>
-                <div className="form-group" style={{ marginBottom: '1.5rem' }}>
-                  <label>CPF</label>
-                  <input 
-                    type="text" 
-                    required 
-                    placeholder="000.000.000-00" 
-                    value={loginForm.cpf}
-                    onChange={handleCpfChange}
-                  />
+              <div className="responsive-admin-login-inner">
+                <div className="responsive-admin-login-brand">
+                  <img src={logo} alt="Logo GESTE" className="login-brand-logo" />
+                  <h2>Bem-vindo à Loja</h2>
+                  <p>Identifique-se para acessar o catálogo de produtos.</p>
                 </div>
-                
-                {loginMode === 'register' && (
-                  <>
-                    <div className="form-group" style={{ marginBottom: '1.5rem' }}>
-                      <label>CNPJ da Empresa (Fornecedor)</label>
-                      <select 
-                        required 
-                        value={loginForm.cnpj}
-                        onChange={handleCompanyChange}
-                      >
-                        <option value="">Selecione uma empresa...</option>
-                        {companies.map(comp => (
-                          <option key={comp.id || comp.cnpj} value={comp.cnpj}>{comp.name} - {comp.cnpj}</option>
-                        ))}
-                      </select>
-                    </div>
-                    <div className="form-group" style={{ marginBottom: '1.5rem' }}>
-                      <label>Seu Nome Completo</label>
-                      <input 
-                        type="text" 
-                        required 
-                        placeholder="Ex: João da Silva" 
-                        value={loginForm.name}
-                        onChange={e => setLoginForm({ ...loginForm, name: e.target.value })}
-                      />
-                    </div>
-                    <div className="form-group" style={{ marginBottom: '1.5rem' }}>
-                      <label>E-mail</label>
-                      <input 
-                        type="email" 
-                        required 
-                        placeholder="seu.email@exemplo.com"
-                        value={loginForm.email}
-                        onChange={e => setLoginForm({ ...loginForm, email: e.target.value })}
-                      />
-                    </div>
-                    <div className="form-group" style={{ marginBottom: '2rem' }}>
-                      <label>Seu WhatsApp</label>
-                      <input 
-                        type="text" 
-                        required 
-                        placeholder="(00) 00000-0000"
-                        value={loginForm.phone}
-                        onChange={handlePhoneChange}
-                        maxLength="15"
-                      />
-                    </div>
-                  </>
-                )}
-                
-                <button type="submit" className="btn-primary" style={{ width: '100%', justifyContent: 'center', padding: '1rem', fontWeight: 'bold', fontSize: '1rem' }}>
-                  {loginMode === 'login' ? 'Entrar no Catálogo' : 'Acessar Catálogo'}
-                </button>
-              </form>
+
+                <div className="login-mode-switch">
+                  <button 
+                    type="button" 
+                    className={loginMode === 'login' ? 'btn-primary login-mode-btn' : 'btn-secondary login-mode-btn'} 
+                    onClick={() => setLoginMode('login')}
+                  >
+                    Já sou cliente
+                  </button>
+                  <button 
+                    type="button" 
+                    className={loginMode === 'register' ? 'btn-primary login-mode-btn' : 'btn-secondary login-mode-btn'} 
+                    onClick={() => setLoginMode('register')}
+                  >
+                    Criar Conta
+                  </button>
+                </div>
+
+                <form onSubmit={handleLogin}>
+                  <div className="form-group login-field">
+                    <label>CPF</label>
+                    <input 
+                      type="text" 
+                      inputMode="numeric"
+                      required 
+                      placeholder="000.000.000-00" 
+                      value={loginForm.cpf}
+                      onChange={handleCpfChange}
+                    />
+                  </div>
+                  
+                  {loginMode === 'register' && (
+                    <>
+                      <div className="form-group login-field">
+                        <label>CNPJ da Empresa (Fornecedor)</label>
+                        <select 
+                          required 
+                          value={loginForm.cnpj}
+                          onChange={handleCompanyChange}
+                        >
+                          <option value="">Selecione uma empresa...</option>
+                          {companies.map(comp => (
+                            <option key={comp.id || comp.cnpj} value={comp.cnpj}>{comp.name} - {comp.cnpj}</option>
+                          ))}
+                        </select>
+                      </div>
+                      <div className="form-group login-field">
+                        <label>Seu Nome Completo</label>
+                        <input 
+                          type="text" 
+                          required 
+                          placeholder="Ex: João da Silva" 
+                          value={loginForm.name}
+                          onChange={e => setLoginForm({ ...loginForm, name: e.target.value })}
+                        />
+                      </div>
+                      <div className="form-group login-field">
+                        <label>E-mail</label>
+                        <input 
+                          type="email" 
+                          required 
+                          autoCapitalize="none"
+                          autoCorrect="off"
+                          spellCheck={false}
+                          placeholder="seu.email@exemplo.com"
+                          value={loginForm.email}
+                          onChange={e => setLoginForm({ ...loginForm, email: e.target.value })}
+                        />
+                      </div>
+                      <div className="form-group login-field">
+                        <label>Seu WhatsApp</label>
+                        <input 
+                          type="text" 
+                          inputMode="tel"
+                          required 
+                          placeholder="(00) 00000-0000"
+                          value={loginForm.phone}
+                          onChange={handlePhoneChange}
+                          maxLength="15"
+                        />
+                      </div>
+                    </>
+                  )}
+                  
+                  <button type="submit" className="btn-primary login-submit-btn">
+                    {loginMode === 'login' ? 'Entrar no Catálogo' : 'Acessar Catálogo'}
+                  </button>
+                </form>
+              </div>
             </div>
-            <div className="responsive-admin-login-image"></div>
+            {!insideApp && <div className="responsive-admin-login-image"></div>}
           </div>
           <AppInstallBanner />
         </div>
