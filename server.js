@@ -83,8 +83,15 @@ app.use('/nfe-api', async (req, res) => {
   }
 });
 
-// Serve static files from the React build
-app.use(express.static(path.join(__dirname, 'dist')));
+// Serve static files from the React build (with proper APK headers)
+app.use(express.static(path.join(__dirname, 'dist'), {
+  setHeaders: (res, filePath) => {
+    if (filePath.endsWith('.apk')) {
+      res.setHeader('Content-Type', 'application/vnd.android.package-archive');
+      res.setHeader('Content-Disposition', `attachment; filename="${path.basename(filePath)}"`);
+    }
+  }
+}));
 
 // Fallback to index.html for React Router
 app.get(/.*/, (req, res) => {

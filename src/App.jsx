@@ -5,7 +5,8 @@ import { collection, query, where, onSnapshot, getDoc, getDocs, doc, setDoc, upd
 import logo from './assets/logo.jpg';
 import { db, auth } from './firebase';
 import emailjs from '@emailjs/browser';
-import { Bell, Headset, User, ShoppingBag, Package, History, CreditCard, ShoppingCart, Search, Heart, Sparkles } from 'lucide-react';
+import { Bell, Headset, User, ShoppingBag, Package, History, CreditCard, ShoppingCart, Search, Heart, Sparkles, Smartphone } from 'lucide-react';
+import AppInstallBanner, { isRunningInAndroidApp } from './components/AppInstallBanner';
 
 const formatCardNumber = (value) => {
   const v = value.replace(/\D/g, '').substring(0, 16);
@@ -997,12 +998,14 @@ function App() {
             </div>
             <div className="responsive-admin-login-image"></div>
           </div>
+          <AppInstallBanner />
         </div>
       );
     }
 
   return (
     <>
+      <AppInstallBanner />
       <header className="header glass-panel main-top-header" style={{ position: 'relative', zIndex: 100, padding: '1rem 5%' }}>
         <div className="top-header-row" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', width: '100%', gap: '1rem', flexWrap: 'wrap' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
@@ -1234,6 +1237,25 @@ function App() {
                 >
                   <Headset size={18} style={{ opacity: 0.7 }} /> Suporte
                 </button>
+                {!isRunningInAndroidApp() && (
+                  <a
+                    href="/GESTE-Loja.apk"
+                    download="GESTE-Loja.apk"
+                    onClick={() => {
+                      try { localStorage.setItem('geste_loja_app_banner_hidden', 'downloaded'); } catch {}
+                      setIsUserMenuOpen(false);
+                    }}
+                    style={{
+                      width: '100%', textAlign: 'left', background: 'transparent', border: 'none',
+                      padding: '0.75rem 1rem', fontSize: '0.9rem', color: '#c2410c', cursor: 'pointer',
+                      display: 'flex', alignItems: 'center', gap: '0.75rem', textDecoration: 'none', fontWeight: 600
+                    }}
+                    onMouseOver={(e) => e.currentTarget.style.background = '#fff7ed'}
+                    onMouseOut={(e) => e.currentTarget.style.background = 'transparent'}
+                  >
+                    <Smartphone size={18} style={{ color: '#FF921C' }} /> Baixar App Android
+                  </a>
+                )}
                 <div style={{ height: '1px', background: '#eee', margin: '0.25rem 0' }} />
                 <button 
                   onClick={() => {
