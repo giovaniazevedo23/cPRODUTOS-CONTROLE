@@ -5,7 +5,7 @@ import { collection, query, where, onSnapshot, getDoc, getDocs, doc, setDoc, upd
 import logo from './assets/logo.jpg';
 import { db, auth } from './firebase';
 import emailjs from '@emailjs/browser';
-import { Bell, Headset, User, ShoppingBag, Package, History, CreditCard, ShoppingCart, Search, Heart, Sparkles, Smartphone } from 'lucide-react';
+import { Bell, Headset, User, ShoppingBag, Package, History, CreditCard, ShoppingCart, Search, Heart, Sparkles, Smartphone, Home, Tag, LogOut, Star, MapPin, FileText, ArrowLeft, MessageCircle, Ticket, Download } from 'lucide-react';
 import AppInstallBanner, { isRunningInAndroidApp } from './components/AppInstallBanner';
 
 const formatCardNumber = (value) => {
@@ -47,6 +47,14 @@ function App() {
   const [customerInfo, setCustomerInfo] = useState(() => JSON.parse(localStorage.getItem('vitrine_customer')) || null);
   const [loginMode, setLoginMode] = useState('login'); // 'login' | 'register'
   const [loginForm, setLoginForm] = useState({ name: '', cnpj: '', phone: '', cpf: '', email: '' });
+  const insideApp = isRunningInAndroidApp();
+
+  useEffect(() => {
+    if (insideApp) {
+      document.documentElement.classList.add('is-android-app');
+      document.body.classList.add('is-android-app');
+    }
+  }, [insideApp]);
 
   useEffect(() => {
     // Keep-alive para evitar que o servidor do Render entre em suspensão
@@ -1010,9 +1018,124 @@ function App() {
     }
 
   return (
-    <>
+    <div className={`loja-root-shell ${insideApp ? 'is-android-app' : ''}`}>
       <AppInstallBanner />
-      <header className="header glass-panel main-top-header" style={{ position: 'relative', zIndex: 100, padding: '1rem 5%' }}>
+
+      {/* AppBar Nativa da Loja: EXCLUSIVA do aplicativo Android (APK) */}
+      {insideApp && (
+        <div className="loja-app-topbar">
+          <div className="loja-app-topbar-row">
+            <div className="loja-app-brand">
+              <img src={logo} alt="GESTE Loja" className="loja-app-logo" />
+              <div className="loja-app-brand-titles">
+                <span className="loja-app-title">
+                  {activeTab === 'conta'
+                    ? 'Minha Conta'
+                    : activeTab === 'ofertas'
+                      ? 'Ofertas do Dia'
+                      : activeTab === 'cupons'
+                        ? 'Cupons'
+                        : activeTab === 'favoritos'
+                          ? 'Favoritos'
+                          : activeTab === 'sugestoes'
+                            ? 'Sugestões'
+                            : (companies.find(c => c.cnpj === customerInfo?.cnpj)?.name || 'GESTE Loja')}
+                </span>
+                <span className="loja-app-sub">GESTE Loja</span>
+              </div>
+            </div>
+
+            <div className="loja-app-top-actions">
+              <button
+                type="button"
+                className="loja-app-icon-btn"
+                onClick={() => setShowMyProfile(true)}
+                aria-label="Notificações e Compras"
+              >
+                <Bell size={20} />
+                {(hasNfeNotification || unreadDealsCount > 0) && (
+                  <span className="loja-app-badge-dot" />
+                )}
+              </button>
+              <button
+                type="button"
+                className="loja-app-icon-btn"
+                onClick={() => setIsCartOpen(true)}
+                aria-label="Carrinho"
+              >
+                <ShoppingCart size={20} />
+                {cart.length > 0 && (
+                  <span className="loja-app-badge-num">
+                    {cart.reduce((a, c) => a + c.cartQuantity, 0)}
+                  </span>
+                )}
+              </button>
+            </div>
+          </div>
+
+          {activeTab !== 'conta' && (
+            <>
+              <div className="loja-app-search-box">
+                <Search size={18} className="loja-app-search-icon" />
+                <input
+                  type="text"
+                  placeholder="Buscar produtos, marcas..."
+                  value={searchTerm}
+                  onChange={(e) => setSearchTerm(e.target.value)}
+                />
+              </div>
+
+              <div className="loja-app-chips">
+                <button
+                  type="button"
+                  className={`loja-app-chip ${activeTab === 'produtos' && !selectedCategory ? 'active' : ''}`}
+                  onClick={() => { setActiveTab('produtos'); setSelectedCategory(''); }}
+                >
+                  Todos
+                </button>
+                <button
+                  type="button"
+                  className={`loja-app-chip ${isCategoryMenuOpen || selectedCategory ? 'active' : ''}`}
+                  onClick={() => setIsCategoryMenuOpen(!isCategoryMenuOpen)}
+                >
+                  {selectedCategory || 'Categorias'} ▾
+                </button>
+                <button
+                  type="button"
+                  className={`loja-app-chip ${activeTab === 'ofertas' ? 'active' : ''}`}
+                  onClick={() => { setActiveTab('ofertas'); setSelectedCategory(''); }}
+                >
+                  Ofertas
+                </button>
+                <button
+                  type="button"
+                  className={`loja-app-chip ${activeTab === 'cupons' ? 'active' : ''}`}
+                  onClick={() => { setActiveTab('cupons'); setSelectedCategory(''); }}
+                >
+                  Cupons
+                </button>
+                <button
+                  type="button"
+                  className={`loja-app-chip ${activeTab === 'favoritos' ? 'active' : ''}`}
+                  onClick={() => { setActiveTab('favoritos'); setSelectedCategory(''); }}
+                >
+                  Favoritos
+                </button>
+                <button
+                  type="button"
+                  className={`loja-app-chip ${activeTab === 'sugestoes' ? 'active' : ''}`}
+                  onClick={() => { setActiveTab('sugestoes'); setSelectedCategory(''); }}
+                >
+                  Sugestões
+                </button>
+              </div>
+            </>
+          )}
+        </div>
+      )}
+
+      {/* Header Tradicional do SITE (oculto dentro do APK, intacto no site!) */}
+      <header className="header glass-panel main-top-header site-only-header" style={{ position: 'relative', zIndex: 100, padding: '1rem 5%' }}>
         <div className="top-header-row" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', width: '100%', gap: '1rem', flexWrap: 'wrap' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
             <img src={logo} alt="Logo" style={{ height: '40px', width: '40px', borderRadius: '8px', objectFit: 'cover' }} />
@@ -1285,9 +1408,9 @@ function App() {
         </div>
       </header>
 
-      {/* Sub-header Navigation */}
-      <div style={{ position: 'relative' }}>
-        <div className="nav-container-scroll" style={{ background: 'var(--primary-color)', padding: '0.75rem 5%', display: 'flex', gap: '2rem', alignItems: 'center', fontSize: '1rem', color: '#fff', position: 'relative', zIndex: 90, overflowX: 'auto', whiteSpace: 'nowrap', WebkitOverflowScrolling: 'touch' }}>
+      {/* Sub-header Navigation (site) + dropdown de categorias */}
+      <div className="site-subheader-wrap" style={{ position: 'relative' }}>
+        <div className="nav-container-scroll site-only-subheader" style={{ background: 'var(--primary-color)', padding: '0.75rem 5%', display: 'flex', gap: '2rem', alignItems: 'center', fontSize: '1rem', color: '#fff', position: 'relative', zIndex: 90, overflowX: 'auto', whiteSpace: 'nowrap', WebkitOverflowScrolling: 'touch' }}>
           
           <div 
             onClick={() => setIsCategoryMenuOpen(!isCategoryMenuOpen)}
@@ -1298,11 +1421,11 @@ function App() {
 
           <div onClick={() => { setActiveTab('ofertas'); setSelectedCategory(''); }} style={{ cursor: 'pointer', fontWeight: activeTab === 'ofertas' ? 'bold' : 'normal' }}>Ofertas</div>
           <div onClick={() => { setActiveTab('cupons'); setSelectedCategory(''); }} style={{ cursor: 'pointer', fontWeight: activeTab === 'cupons' ? 'bold' : 'normal' }}>Cupons</div>
-          <div onClick={() => { setActiveTab('favoritos'); setSelectedCategory(''); }} style={{ cursor: 'pointer', fontWeight: activeTab === 'favoritos' ? 'bold' : 'normal', display: 'flex', alignItems: 'center', gap: '4px' }}>
-            <Heart size={16} fill={activeTab === 'favoritos' ? 'var(--primary-color)' : 'none'} color={activeTab === 'favoritos' ? 'var(--primary-color)' : 'currentColor'} /> Favoritos
+          <div onClick={() => { setActiveTab('favoritos'); setSelectedCategory(''); }} style={{ cursor: 'pointer', fontWeight: activeTab === 'favoritos' ? 'bold' : 'normal' }}>
+            Favoritos
           </div>
           <div onClick={() => { setActiveTab('sugestoes'); setSelectedCategory(''); }} style={{ cursor: 'pointer', fontWeight: activeTab === 'sugestoes' ? 'bold' : 'normal', display: 'flex', alignItems: 'center', gap: '4px' }}>
-            <Sparkles size={16} color="var(--primary-color)" /> Sugestões
+            Sugestões
           </div>
         </div>
 
@@ -1341,7 +1464,110 @@ function App() {
 
       <div className="app-container vitrine-app-container">
 
-      <main className="main-content" style={{ marginTop: '2rem' }}>
+      <main className="main-content" style={{ marginTop: insideApp ? '0.75rem' : '2rem' }}>
+        {activeTab === 'conta' && insideApp ? (
+          <div className="loja-account-hub">
+            {/* Cartão de Perfil do Cliente */}
+            <div className="loja-hub-profile-card">
+              <div className="loja-hub-profile-top">
+                <div className="loja-hub-avatar">
+                  {(customerInfo.name || 'C').charAt(0).toUpperCase()}
+                </div>
+                <div style={{ minWidth: 0, flex: 1 }}>
+                  <div className="loja-hub-name">{customerInfo.name}</div>
+                  <div className="loja-hub-meta">CPF: {customerInfo.cpf || '—'}</div>
+                  {customerInfo.email && <div className="loja-hub-meta">{customerInfo.email}</div>}
+                </div>
+              </div>
+
+              <button
+                type="button"
+                className="btn-primary loja-hub-edit-btn"
+                onClick={() => setShowProfileModal(true)}
+              >
+                <User size={16} /> Editar Meus Dados
+              </button>
+            </div>
+
+            {/* Grade 2x2 de Acessos em Tela Cheia */}
+            <div className="loja-hub-section-title">Minhas Compras & Atividade</div>
+            <div className="loja-hub-grid">
+              <button type="button" className="loja-hub-tile" onClick={() => setShowMyProfile(true)}>
+                <div className="loja-hub-tile-icon">
+                  <ShoppingBag size={22} />
+                  {unreadDealsCount > 0 && <span className="loja-hub-tile-dot" />}
+                </div>
+                <div className="loja-hub-tile-title">Compras</div>
+                <div className="loja-hub-tile-sub">Em andamento</div>
+              </button>
+
+              <button type="button" className="loja-hub-tile" onClick={() => setShowMeusPedidosModal(true)}>
+                <div className="loja-hub-tile-icon">
+                  <Package size={22} />
+                </div>
+                <div className="loja-hub-tile-title">Meus Pedidos</div>
+                <div className="loja-hub-tile-sub">Entregues e notas</div>
+              </button>
+
+              <button type="button" className="loja-hub-tile" onClick={() => setShowViewedHistoryModal(true)}>
+                <div className="loja-hub-tile-icon">
+                  <History size={22} />
+                </div>
+                <div className="loja-hub-tile-title">Histórico</div>
+                <div className="loja-hub-tile-sub">Vistos recentemente</div>
+              </button>
+
+              <button type="button" className="loja-hub-tile" onClick={() => setShowPaymentModal(true)}>
+                <div className="loja-hub-tile-icon">
+                  <CreditCard size={22} />
+                </div>
+                <div className="loja-hub-tile-title">Pagamentos</div>
+                <div className="loja-hub-tile-sub">Cartões e métodos</div>
+              </button>
+            </div>
+
+            {/* Opções Adicionais */}
+            <div className="loja-hub-section-title">Mais Opções</div>
+            <div className="loja-hub-actions-list">
+              <button
+                type="button"
+                className="loja-hub-action-row"
+                onClick={() => { setActiveTab('cupons'); window.scrollTo({ top: 0, behavior: 'smooth' }); }}
+              >
+                <Ticket size={19} />
+                <span>Meus Cupons</span>
+              </button>
+              <button
+                type="button"
+                className="loja-hub-action-row"
+                onClick={() => { setActiveTab('favoritos'); window.scrollTo({ top: 0, behavior: 'smooth' }); }}
+              >
+                <Star size={19} />
+                <span>Meus Favoritos</span>
+              </button>
+              <button
+                type="button"
+                className="loja-hub-action-row"
+                onClick={() => setShowSupportModal(true)}
+              >
+                <Headset size={19} />
+                <span>Suporte e Atendimento</span>
+              </button>
+              <button
+                type="button"
+                className="loja-hub-action-row danger"
+                onClick={() => {
+                  localStorage.removeItem('vitrine_customer');
+                  setCustomerInfo(null);
+                }}
+              >
+                <LogOut size={19} />
+                <span>Sair da Conta</span>
+              </button>
+            </div>
+          </div>
+        ) : (
+        <>
         <div className="toolbar search-toolbar glass-panel" style={{ padding: '1.5rem', marginBottom: '1.5rem', borderRadius: '1rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '1rem' }}>
           <h2 style={{ margin: 0, color: 'var(--text-primary)' }}>
             {activeTab === 'ofertas' ? 'Ofertas do Dia' : (activeTab === 'cupons' ? 'Seus Cupons de Desconto' : (activeTab === 'favoritos' ? 'Meus Favoritos' : (activeTab === 'sugestoes' ? 'Sugestões Para Você' : (selectedCategory ? `Categoria: ${selectedCategory}` : `Produtos Disponíveis - ${companies.find(c => c.cnpj === customerInfo?.cnpj)?.name?.toUpperCase() || 'GESTE'}`))))}
@@ -1573,6 +1799,8 @@ function App() {
             );
           }))}
         </div>
+        </>
+        )}
       </main>
 
       {/* Modal de Quantidade */}
@@ -2288,218 +2516,224 @@ function App() {
         </div>
       )}
 
-      {/* Modal Histórico Visualizado */}
+      {/* Modal / Tela Cheia — Histórico Visualizado */}
       {showViewedHistoryModal && (
-        <div className="modal-overlay" style={{ zIndex: 1000 }}>
-          <div className="modal-content glass-panel" style={{ maxWidth: '800px', width: '95%', maxHeight: '90vh', overflowY: 'auto' }}>
-            <div className="modal-header">
-              <h2>Histórico de Produtos Visualizados</h2>
+        <div className="modal-overlay loja-sheet-overlay" style={{ zIndex: 1050 }}>
+          <div className="modal-content glass-panel loja-fullscreen-sheet" style={{ maxWidth: '800px', width: '95%', maxHeight: '90vh', overflowY: 'auto' }}>
+            <div className="modal-header loja-sheet-header">
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem' }}>
+                <button type="button" className="loja-sheet-back-btn" onClick={() => setShowViewedHistoryModal(false)} aria-label="Voltar">
+                  <ArrowLeft size={20} />
+                </button>
+                <h2 style={{ margin: 0, fontSize: '1.12rem' }}>Histórico Visualizado</h2>
+              </div>
               <button className="close-btn" onClick={() => setShowViewedHistoryModal(false)}>×</button>
             </div>
-            {viewedProductsHistory.length === 0 ? (
-              <p style={{ textAlign: 'center', color: 'var(--text-secondary)' }}>Você ainda não visualizou nenhum produto.</p>
-            ) : (
-              <div className="product-grid">
-                {viewedProductsHistory.map(item => (
-                  <div 
-                    key={item.id} 
-                    style={{ background: 'white', border: '1px solid var(--glass-border)', borderRadius: '0.5rem', padding: '1rem', cursor: 'pointer', display: 'flex', flexDirection: 'column', alignItems: 'center' }}
-                    onClick={() => { setShowViewedHistoryModal(false); handleViewProduct(item); }}
-                  >
-                    {item.imageUrl ? (
-                      <img src={item.imageUrl} alt={item.name} style={{ width: '100px', height: '100px', objectFit: 'contain', marginBottom: '1rem' }} />
-                    ) : (
-                      <div style={{ width: '100px', height: '100px', background: 'var(--background-color)', borderRadius: '0.5rem', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '2rem', marginBottom: '1rem' }}>📦</div>
-                    )}
-                    <div style={{ fontWeight: 'bold', fontSize: '0.9rem', textAlign: 'center', marginBottom: '0.5rem' }}>{item.name}</div>
-                    <div style={{ color: 'var(--primary-color)', fontWeight: 'bold' }}>R$ {Number(item.price).toLocaleString('pt-BR', {minimumFractionDigits: 2, maximumFractionDigits: 2})}</div>
-                  </div>
-                ))}
-              </div>
-            )}
-            <div className="form-actions" style={{ justifyContent: 'center', marginTop: '1.5rem' }}>
-              <button className="btn-secondary" onClick={() => setShowViewedHistoryModal(false)}>Fechar</button>
+            <div className="loja-sheet-body">
+              {viewedProductsHistory.length === 0 ? (
+                <div className="loja-empty-card">Você ainda não visualizou nenhum produto.</div>
+              ) : (
+                <div className="product-grid">
+                  {viewedProductsHistory.map(item => (
+                    <div 
+                      key={item.id} 
+                      className="loja-history-card"
+                      onClick={() => { setShowViewedHistoryModal(false); handleViewProduct(item); }}
+                    >
+                      {item.imageUrl ? (
+                        <img src={item.imageUrl} alt={item.name} style={{ width: '100px', height: '100px', objectFit: 'contain', marginBottom: '0.75rem' }} />
+                      ) : (
+                        <div style={{ width: '100px', height: '100px', background: '#f8fafc', borderRadius: '10px', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#94a3b8', marginBottom: '0.75rem' }}>
+                          <Package size={32} />
+                        </div>
+                      )}
+                      <div style={{ fontWeight: 700, fontSize: '0.88rem', textAlign: 'center', marginBottom: '0.4rem', color: '#111827' }}>{item.name}</div>
+                      <div style={{ color: 'var(--primary-color)', fontWeight: 800, fontSize: '0.96rem' }}>R$ {Number(item.price).toLocaleString('pt-BR', {minimumFractionDigits: 2, maximumFractionDigits: 2})}</div>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           </div>
         </div>
       )}
 
-      {/* Modal Minhas Compras */}
+      {/* Modal / Tela Cheia — Minhas Compras (todas as compras visíveis com rolagem livre) */}
       {showMyProfile && (
-        <div className="modal-overlay" style={{ zIndex: 1000 }}>
-          <div className="modal-content glass-panel" style={{ maxWidth: '500px' }}>
-            <div className="modal-header">
-              <h2>Minhas Compras</h2>
+        <div className="modal-overlay loja-sheet-overlay" style={{ zIndex: 1050 }}>
+          <div className="modal-content glass-panel loja-fullscreen-sheet" style={{ maxWidth: '680px', width: '95%', maxHeight: '90vh', padding: 0 }}>
+            <div className="modal-header loja-sheet-header">
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem' }}>
+                <button type="button" className="loja-sheet-back-btn" onClick={() => setShowMyProfile(false)} aria-label="Voltar">
+                  <ArrowLeft size={20} />
+                </button>
+                <h2 style={{ margin: 0, fontSize: '1.12rem' }}>Minhas Compras</h2>
+              </div>
               <button className="close-btn" onClick={() => setShowMyProfile(false)}>×</button>
             </div>
             
-            <div style={{ maxHeight: '400px', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '1rem' }}>
-              {deals.filter(d => (d.customerCpf === customerInfo.cpf || d.client === customerInfo.name) && d.shippingStatus !== 'Entregue').length === 0 ? (
-                <p style={{ textAlign: 'center', color: 'var(--text-secondary)' }}>Você não possui compras em andamento nesta loja.</p>
+            <div className="loja-sheet-body" style={{ display: 'flex', flexDirection: 'column', gap: '0.9rem' }}>
+              {deals.filter(d => (d.customerCpf === customerInfo.cpf || d.client === customerInfo.name)).length === 0 ? (
+                <div className="loja-empty-card">Você ainda não realizou nenhuma compra nesta loja.</div>
               ) : (
-                deals.filter(d => (d.customerCpf === customerInfo.cpf || d.client === customerInfo.name) && d.shippingStatus !== 'Entregue').map(deal => (
+                deals
+                  .filter(d => (d.customerCpf === customerInfo.cpf || d.client === customerInfo.name))
+                  .sort((a, b) => new Date(b.date) - new Date(a.date))
+                  .map(deal => (
                   <div 
                     key={deal.id} 
-                    style={{ background: 'white', border: '1px solid var(--glass-border)', borderRadius: '0.5rem', padding: '1rem', cursor: 'pointer', transition: 'all 0.2s' }}
+                    className="loja-order-card"
                     onClick={() => setViewingDeal(viewingDeal === deal.id ? null : deal.id)}
                   >
-                    <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '0.5rem' }}>
-                      <strong style={{ color: 'var(--text-primary)' }}>{new Date(deal.date).toLocaleDateString()}</strong>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.6rem', gap: '0.5rem' }}>
+                      <div>
+                        <strong style={{ color: '#111827', fontSize: '0.92rem' }}>Pedido #{deal.id.slice(-6)}</strong>
+                        <div style={{ fontSize: '0.75rem', color: '#64748b' }}>{new Date(deal.date).toLocaleDateString('pt-BR')}</div>
+                      </div>
                       <span style={{ 
-                        background: deal.shippingStatus === 'Entregue' ? '#d1fae5' : (deal.status === 'Perdido' ? '#fee2e2' : '#fef3c7'), 
-                        color: deal.shippingStatus === 'Entregue' ? '#065f46' : (deal.status === 'Perdido' ? '#991b1b' : '#92400e'),
-                        padding: '0.2rem 0.5rem', borderRadius: '0.25rem', fontSize: '0.75rem', fontWeight: 'bold'
+                        background: deal.shippingStatus === 'Entregue' ? '#dcfce7' : (deal.status === 'Perdido' ? '#fee2e2' : '#fff7ed'), 
+                        color: deal.shippingStatus === 'Entregue' ? '#166534' : (deal.status === 'Perdido' ? '#991b1b' : '#c2410c'),
+                        padding: '0.25rem 0.65rem', borderRadius: '999px', fontSize: '0.74rem', fontWeight: 700
                       }}>
-                        {deal.shippingStatus === 'Entregue' ? 'Finalizado' : deal.status === 'Perdido' ? 'Cancelado' : 'Em andamento'}
+                        {deal.shippingStatus === 'Entregue' ? 'Entregue' : deal.status === 'Perdido' ? 'Cancelado' : (deal.shippingStatus || 'Em andamento')}
                       </span>
                     </div>
-                    <div style={{ fontSize: '0.85rem', color: 'var(--text-secondary)', marginBottom: '0.5rem' }}>
-                      <strong>Itens: </strong>
+                    <div style={{ fontSize: '0.86rem', color: '#475569', marginBottom: '0.65rem', lineHeight: 1.4 }}>
+                      <strong style={{ color: '#1f2937' }}>Itens: </strong>
                       {deal.products ? deal.products.map(p => `${p.quantity}x ${p.name}`).join(', ') : 'N/A'}
                     </div>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderTop: '1px solid var(--glass-border)', paddingTop: '0.5rem' }}>
-                      <span style={{ fontSize: '0.85rem', color: 'var(--text-secondary)' }}>Vendedor: {deal.salesperson || 'N/A'}</span>
-                      <strong style={{ color: 'var(--primary-color)' }}>R$ {deal.value.toLocaleString('pt-BR', {minimumFractionDigits: 2, maximumFractionDigits: 2})}</strong>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderTop: '1px solid #f1f5f9', paddingTop: '0.65rem' }}>
+                      <span style={{ fontSize: '0.8rem', color: '#64748b' }}>Vendedor: {deal.salesperson || 'Atendimento'}</span>
+                      <strong style={{ color: 'var(--primary-color)', fontSize: '1rem' }}>R$ {Number(deal.value || 0).toLocaleString('pt-BR', {minimumFractionDigits: 2, maximumFractionDigits: 2})}</strong>
                     </div>
 
                     {viewingDeal === deal.id && deal.status !== 'Perdido' && (
-                      <div style={{ marginTop: '1.5rem', borderTop: '1px dashed #ccc', paddingTop: '1rem' }}>
-                        
+                      <div style={{ marginTop: '1.1rem', borderTop: '1px dashed #e2e8f0', paddingTop: '1rem' }}>
                         {/* Status timeline */}
-                        <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.75rem', fontWeight: 'bold', marginBottom: '1.5rem', position: 'relative' }}>
-                          <div style={{ position: 'absolute', top: '10px', left: '10%', right: '10%', height: '2px', background: '#eee', zIndex: 0 }}></div>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.7rem', fontWeight: 700, marginBottom: '1.25rem', position: 'relative' }}>
+                          <div style={{ position: 'absolute', top: '10px', left: '10%', right: '10%', height: '2px', background: '#e2e8f0', zIndex: 0 }}></div>
                           
-                          <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', zIndex: 1, gap: '0.25rem', color: ['Recebido', 'Preparando', 'Em Trânsito', 'Entregue'].includes(deal.shippingStatus || 'Recebido') ? '#00a650' : '#ccc' }}>
-                            <div style={{ width: '20px', height: '20px', borderRadius: '50%', background: ['Recebido', 'Preparando', 'Em Trânsito', 'Entregue'].includes(deal.shippingStatus || 'Recebido') ? '#00a650' : '#ccc', color: 'white', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>✓</div>
+                          <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', zIndex: 1, gap: '0.25rem', color: ['Recebido', 'Preparando', 'Em Trânsito', 'Entregue'].includes(deal.shippingStatus || 'Recebido') ? '#059669' : '#94a3b8' }}>
+                            <div style={{ width: '20px', height: '20px', borderRadius: '50%', background: ['Recebido', 'Preparando', 'Em Trânsito', 'Entregue'].includes(deal.shippingStatus || 'Recebido') ? '#059669' : '#cbd5e1', color: 'white', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>✓</div>
                             <span>Recebido</span>
                           </div>
-                          <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', zIndex: 1, gap: '0.25rem', color: ['Preparando', 'Em Trânsito', 'Entregue'].includes(deal.shippingStatus) ? '#00a650' : '#ccc' }}>
-                            <div style={{ width: '20px', height: '20px', borderRadius: '50%', background: ['Preparando', 'Em Trânsito', 'Entregue'].includes(deal.shippingStatus) ? '#00a650' : '#eee', color: 'white', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>{['Preparando', 'Em Trânsito', 'Entregue'].includes(deal.shippingStatus) ? '✓' : ''}</div>
+                          <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', zIndex: 1, gap: '0.25rem', color: ['Preparando', 'Em Trânsito', 'Entregue'].includes(deal.shippingStatus) ? '#059669' : '#94a3b8' }}>
+                            <div style={{ width: '20px', height: '20px', borderRadius: '50%', background: ['Preparando', 'Em Trânsito', 'Entregue'].includes(deal.shippingStatus) ? '#059669' : '#e2e8f0', color: 'white', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>{['Preparando', 'Em Trânsito', 'Entregue'].includes(deal.shippingStatus) ? '✓' : ''}</div>
                             <span>Preparando</span>
                           </div>
-                          <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', zIndex: 1, gap: '0.25rem', color: ['Em Trânsito', 'Entregue'].includes(deal.shippingStatus) ? '#00a650' : '#ccc' }}>
-                            <div style={{ width: '20px', height: '20px', borderRadius: '50%', background: ['Em Trânsito', 'Entregue'].includes(deal.shippingStatus) ? '#00a650' : '#eee', color: 'white', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>{['Em Trânsito', 'Entregue'].includes(deal.shippingStatus) ? '✓' : ''}</div>
+                          <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', zIndex: 1, gap: '0.25rem', color: ['Em Trânsito', 'Entregue'].includes(deal.shippingStatus) ? '#059669' : '#94a3b8' }}>
+                            <div style={{ width: '20px', height: '20px', borderRadius: '50%', background: ['Em Trânsito', 'Entregue'].includes(deal.shippingStatus) ? '#059669' : '#e2e8f0', color: 'white', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>{['Em Trânsito', 'Entregue'].includes(deal.shippingStatus) ? '✓' : ''}</div>
                             <span>Em Trânsito</span>
                           </div>
-                          <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', zIndex: 1, gap: '0.25rem', color: ['Entregue'].includes(deal.shippingStatus) ? '#00a650' : '#ccc' }}>
-                            <div style={{ width: '20px', height: '20px', borderRadius: '50%', background: ['Entregue'].includes(deal.shippingStatus) ? '#00a650' : '#eee', color: 'white', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>{['Entregue'].includes(deal.shippingStatus) ? '✓' : ''}</div>
+                          <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', zIndex: 1, gap: '0.25rem', color: ['Entregue'].includes(deal.shippingStatus) ? '#059669' : '#94a3b8' }}>
+                            <div style={{ width: '20px', height: '20px', borderRadius: '50%', background: ['Entregue'].includes(deal.shippingStatus) ? '#059669' : '#e2e8f0', color: 'white', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>{['Entregue'].includes(deal.shippingStatus) ? '✓' : ''}</div>
                             <span>Entregue</span>
                           </div>
                         </div>
 
-                        {/* Rastreamento Customizado (Mensagens do Admin) */}
-                        <div style={{ background: '#f5f5f5', padding: '1rem', borderRadius: '0.5rem', marginBottom: '1.5rem' }}>
-                          <h4 style={{ margin: '0 0 1rem 0', color: 'var(--text-primary)', fontSize: '0.9rem' }}>📍 Atualizações do Envio</h4>
+                        {/* Rastreamento Customizado */}
+                        <div style={{ background: '#f8fafc', padding: '0.9rem', borderRadius: '12px', marginBottom: '1rem', border: '1px solid #eef2f6' }}>
+                          <h4 style={{ margin: '0 0 0.75rem 0', color: '#111827', fontSize: '0.86rem', display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
+                            <MapPin size={15} style={{ color: 'var(--primary-color)' }} /> Atualizações do Envio
+                          </h4>
                           {deal.tracking && deal.tracking.length > 0 ? (
-                            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.65rem' }}>
                               {deal.tracking.map((track, idx) => (
-                                <div key={idx} style={{ display: 'flex', gap: '0.75rem', borderLeft: '2px solid #3483fa', paddingLeft: '10px' }}>
-                                  <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)', width: '65px', flexShrink: 0 }}>
+                                <div key={idx} style={{ display: 'flex', gap: '0.65rem', borderLeft: '2px solid var(--primary-color)', paddingLeft: '10px' }}>
+                                  <div style={{ fontSize: '0.74rem', color: '#64748b', width: '48px', flexShrink: 0 }}>
                                     {new Date(track.date).toLocaleDateString('pt-BR', {day:'2-digit', month:'2-digit'})}
                                   </div>
-                                  <div style={{ fontSize: '0.85rem', color: '#333' }}>
+                                  <div style={{ fontSize: '0.82rem', color: '#334155' }}>
                                     {track.msg}
                                   </div>
                                 </div>
                               ))}
                             </div>
                           ) : (
-                            <p style={{ margin: 0, fontSize: '0.8rem', color: 'var(--text-secondary)' }}>Nenhuma atualização ainda.</p>
+                            <p style={{ margin: 0, fontSize: '0.8rem', color: '#64748b' }}>Nenhuma atualização ainda.</p>
                           )}
                         </div>
 
-                        {/* Mensagens com Vendedor */}
-                        <div style={{ background: '#fff', border: '1px solid #ddd', padding: '1rem', borderRadius: '0.5rem', marginBottom: '1.5rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
-                            <div style={{ width: '40px', height: '40px', background: '#00a650', color: 'white', borderRadius: '50%', display: 'flex', alignItems: 'center', justifyContent: 'center', fontWeight: 'bold' }}>
-                              {deal.salesperson ? deal.salesperson.charAt(0).toUpperCase() : 'V'}
-                            </div>
-                            <div>
-                              <div style={{ fontWeight: 'bold', fontSize: '0.9rem' }}>Vendedor: {deal.salesperson || 'Atendimento'}</div>
-                              <button 
-                                onClick={async (e) => { 
-                                  e.stopPropagation(); 
-                                  setInternalChat({ dealId: deal.id, msg: '' }); 
-                                  if (deal.messages && deal.messages.length > 0 && deal.messages[deal.messages.length - 1].role === 'admin' && !deal.clientRead) {
-                                    try {
-                                      const { doc, updateDoc } = await import('firebase/firestore');
-                                      await updateDoc(doc(db, 'deals', deal.id), { clientRead: true });
-                                    } catch(err) { console.error(err); }
-                                  }
-                                }}
-                                style={{ background: 'none', border: 'none', fontSize: '0.8rem', color: '#3483fa', textDecoration: 'none', padding: 0, cursor: 'pointer', textAlign: 'left', display: 'flex', alignItems: 'center', gap: '0.25rem' }}
-                              >
-                                Abrir Chat do Pedido
-                                {deal.messages && deal.messages.length > 0 && deal.messages[deal.messages.length - 1].role === 'admin' && !deal.clientRead && (
-                                  <span style={{ width: '8px', height: '8px', background: 'var(--danger)', borderRadius: '50%', display: 'inline-block' }}></span>
-                                )}
-                              </button>
-                              {deal.messages && deal.messages.length > 0 && (
-                                <button 
-                                  onClick={(e) => { e.stopPropagation(); setSellerReviewForm({ dealId: deal.id, salesperson: deal.salesperson || 'Atendimento', stars: 5, comment: '' }); }}
-                                  style={{ background: 'none', border: 'none', fontSize: '0.8rem', color: '#ff921c', textDecoration: 'none', padding: 0, cursor: 'pointer', textAlign: 'left', display: 'flex', alignItems: 'center', gap: '0.25rem', marginTop: '0.5rem' }}
-                                >
-                                  ⭐ Avaliar Vendedor
-                                </button>
-                              )}
-                            </div>
-                          </div>
+                        {/* Ações da compra */}
+                        <div className="loja-order-actions-grid" onClick={e => e.stopPropagation()}>
+                          <button 
+                            type="button"
+                            className="loja-btn-secondary-pill"
+                            onClick={async (e) => { 
+                              e.stopPropagation(); 
+                              setInternalChat({ dealId: deal.id, msg: '' }); 
+                              if (deal.messages && deal.messages.length > 0 && deal.messages[deal.messages.length - 1].role === 'admin' && !deal.clientRead) {
+                                try {
+                                  const { doc, updateDoc } = await import('firebase/firestore');
+                                  await updateDoc(doc(db, 'deals', deal.id), { clientRead: true });
+                                } catch(err) { console.error(err); }
+                              }
+                            }}
+                          >
+                            <MessageCircle size={15} />
+                            <span>Chat do Pedido</span>
+                            {deal.messages && deal.messages.length > 0 && deal.messages[deal.messages.length - 1].role === 'admin' && !deal.clientRead && (
+                              <span style={{ width: '8px', height: '8px', background: 'var(--danger)', borderRadius: '50%' }}></span>
+                            )}
+                          </button>
+
+                          {deal.messages && deal.messages.length > 0 && (
+                            <button 
+                              type="button"
+                              className="loja-btn-amber-pill"
+                              onClick={(e) => { e.stopPropagation(); setSellerReviewForm({ dealId: deal.id, salesperson: deal.salesperson || 'Atendimento', stars: 5, comment: '' }); }}
+                            >
+                              <Star size={15} />
+                              <span>Avaliar Vendedor</span>
+                            </button>
+                          )}
                         </div>
 
-                        {/* Informações da Compra (Nota Fiscal) */}
-                        <div style={{ background: '#fff', border: '1px solid #ddd', padding: '1rem', borderRadius: '0.5rem', marginBottom: '1.5rem' }}>
-                          <h4 style={{ margin: '0 0 0.5rem 0', color: 'var(--text-primary)', fontSize: '0.9rem' }}>Informações da compra</h4>
-                          <div style={{ display: 'flex', gap: '0.75rem', alignItems: 'center' }}>
-                            <div style={{ width: '40px', height: '40px', background: '#f5f5f5', borderRadius: '50%', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '1.2rem' }}>
-                              📄
-                            </div>
-                            <div>
-                              <div style={{ fontSize: '0.85rem', color: '#333' }}>Gerada em {new Date(deal.date).toLocaleDateString()}</div>
-                              {deal.chaveAcesso ? (
-                                <>
-                                  {deal.nfePdfUrl ? (
-                                    <a href={deal.nfePdfUrl} target="_blank" rel="noopener noreferrer" style={{ fontSize: '0.8rem', color: '#00a650', textDecoration: 'none', display: 'inline-block', marginRight: '10px' }}>Baixar PDF da NFe ▾</a>
-                                  ) : null}
-                                  <a href={`https://www.nfe.fazenda.gov.br/portal/consultaRecaptcha.aspx?tipoConteudo=XbSeqxE8pl8=&tipoConsulta=resumo&nfe=${deal.chaveAcesso}`} target="_blank" rel="noopener noreferrer" style={{ fontSize: '0.8rem', color: '#3483fa', textDecoration: 'none' }}>Consultar Nota Fiscal ▾</a>
-                                </>
-                              ) : (
-                                <span style={{ fontSize: '0.8rem', color: '#999' }}>Nota fiscal ainda não emitida</span>
-                              )}
-                            </div>
+                        {/* Informações da Nota Fiscal */}
+                        <div style={{ background: '#f8fafc', border: '1px solid #eef2f6', padding: '0.85rem', borderRadius: '12px', marginTop: '0.85rem', display: 'flex', gap: '0.75rem', alignItems: 'center' }}>
+                          <div style={{ width: '36px', height: '36px', background: '#ffffff', border: '1px solid #e2e8f0', borderRadius: '10px', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#475569', flexShrink: 0 }}>
+                            <FileText size={18} />
+                          </div>
+                          <div>
+                            <div style={{ fontSize: '0.82rem', fontWeight: 600, color: '#1f2937' }}>Nota Fiscal</div>
+                            {deal.chaveAcesso ? (
+                              <div style={{ display: 'flex', gap: '0.75rem', marginTop: '0.2rem', flexWrap: 'wrap' }}>
+                                {deal.nfePdfUrl && (
+                                  <a href={deal.nfePdfUrl} target="_blank" rel="noopener noreferrer" style={{ fontSize: '0.78rem', color: '#059669', fontWeight: 600, textDecoration: 'none' }}>Baixar PDF</a>
+                                )}
+                                <a href={`https://www.nfe.fazenda.gov.br/portal/consultaRecaptcha.aspx?tipoConteudo=XbSeqxE8pl8=&tipoConsulta=resumo&nfe=${deal.chaveAcesso}`} target="_blank" rel="noopener noreferrer" style={{ fontSize: '0.78rem', color: '#2563eb', fontWeight: 600, textDecoration: 'none' }}>Consultar NFe</a>
+                              </div>
+                            ) : (
+                              <span style={{ fontSize: '0.76rem', color: '#94a3b8' }}>Ainda não emitida</span>
+                            )}
                           </div>
                         </div>
 
                         {deal.shippingStatus === 'Entregue' && (
-                          <div style={{ textAlign: 'center' }}>
-                            <button 
-                              className="btn-primary" 
-                              style={{ width: '100%', padding: '0.75rem', background: '#3483fa' }}
-                              onClick={(e) => { 
-                                e.stopPropagation(); 
-                                setReviewForm({ 
-                                  dealId: deal.id, 
-                                  productId: deal.products[0]?.sku, 
-                                  productName: deal.products[0]?.name,
-                                  stars: 5, 
-                                  comment: '', 
-                                  photo: '' 
-                                }); 
-                              }}
-                            >
-                              ⭐ Opinar sobre o Produto
-                            </button>
-                          </div>
+                          <button 
+                            type="button"
+                            className="loja-btn-amber-pill"
+                            style={{ width: '100%', marginTop: '0.85rem' }}
+                            onClick={(e) => { 
+                              e.stopPropagation(); 
+                              setReviewForm({ 
+                                dealId: deal.id, 
+                                productId: deal.products[0]?.sku, 
+                                productName: deal.products[0]?.name,
+                                stars: 5, 
+                                comment: '', 
+                                photo: '' 
+                              }); 
+                            }}
+                          >
+                            <Star size={15} /> Avaliar Produto
+                          </button>
                         )}
                       </div>
                     )}
                   </div>
                 ))
-
               )}
-            </div>
-
-            <div className="form-actions" style={{ justifyContent: 'center' }}>
-              <button className="btn-secondary" onClick={() => setShowMyProfile(false)}>Fechar</button>
             </div>
           </div>
         </div>
@@ -2507,56 +2741,58 @@ function App() {
 
       </div>
 
-      {/* Modal Meus Pedidos (Shopee Layout) */}
+      {/* Modal / Tela Cheia — Meus Pedidos (Layout Moderno de Aplicativo) */}
       {showMeusPedidosModal && (
-        <div className="modal-overlay" style={{ zIndex: 1000 }}>
-          <div className="modal-content glass-panel" style={{ maxWidth: '800px', width: '95%', maxHeight: '90vh', overflowY: 'auto', background: '#f5f5f5', padding: 0 }}>
-            <div className="modal-header" style={{ background: '#fff', padding: '1rem', borderBottom: '1px solid #eee' }}>
-              <h2 style={{ margin: 0, fontSize: '1.25rem' }}>Meus Pedidos</h2>
+        <div className="modal-overlay loja-sheet-overlay" style={{ zIndex: 1050 }}>
+          <div className="modal-content glass-panel loja-fullscreen-sheet" style={{ maxWidth: '800px', width: '95%', maxHeight: '90vh', background: '#f5f6f8', padding: 0 }}>
+            <div className="modal-header loja-sheet-header">
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem' }}>
+                <button type="button" className="loja-sheet-back-btn" onClick={() => setShowMeusPedidosModal(false)} aria-label="Voltar">
+                  <ArrowLeft size={20} />
+                </button>
+                <h2 style={{ margin: 0, fontSize: '1.12rem' }}>Meus Pedidos</h2>
+              </div>
               <button className="close-btn" onClick={() => setShowMeusPedidosModal(false)}>×</button>
             </div>
             
-            <div style={{ padding: '1rem', display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+            <div className="loja-sheet-body" style={{ display: 'flex', flexDirection: 'column', gap: '0.95rem' }}>
               {deals.filter(d => (d.customerCpf === customerInfo.cpf || d.client === customerInfo.name) && d.shippingStatus === 'Entregue').length === 0 ? (
-                <div style={{ textAlign: 'center', background: '#fff', padding: '2rem', borderRadius: '4px' }}>Você ainda não tem pedidos finalizados.</div>
+                <div className="loja-empty-card">Você ainda não tem pedidos finalizados.</div>
               ) : (
-                deals.filter(d => (d.customerCpf === customerInfo.cpf || d.client === customerInfo.name) && d.shippingStatus === 'Entregue').map(deal => {
+                deals
+                  .filter(d => (d.customerCpf === customerInfo.cpf || d.client === customerInfo.name) && d.shippingStatus === 'Entregue')
+                  .sort((a, b) => new Date(b.date) - new Date(a.date))
+                  .map(deal => {
                   const hasReviewed = productReviews.some(r => r.dealId === deal.id);
                   return (
-                  <div key={deal.id} style={{ background: '#fff', borderRadius: '4px', overflow: 'hidden', boxShadow: '0 1px 2px rgba(0,0,0,0.1)' }}>
-                    {/* Header */}
-                    <div style={{ display: 'flex', justifyContent: 'space-between', padding: '0.75rem 1rem', borderBottom: '1px solid #eee', alignItems: 'center' }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontWeight: 'bold', color: '#333' }}>
-                        {deal.salesperson || 'Geste Store'}
+                  <div key={deal.id} className="loja-pedido-card">
+                    {/* Cabeçalho do Pedido */}
+                    <div className="loja-pedido-card-header">
+                      <div>
+                        <div className="loja-pedido-seller">{deal.salesperson || 'GESTE Store'}</div>
+                        <div className="loja-pedido-proto">Protocolo #{deal.id.slice(-6)} • {new Date(deal.date).toLocaleDateString('pt-BR')}</div>
                       </div>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '1rem' }}>
-                        <div style={{ color: '#666', fontSize: '0.85rem', fontWeight: 'bold' }}>
-                          Protocolo: #{deal.id.slice(-6)}
-                        </div>
-                        <div style={{ background: '#00bfa5', color: 'white', padding: '0.3rem 0.6rem', borderRadius: '4px', fontSize: '0.85rem', fontWeight: 'bold' }}>
-                          PEDIDO ENTREGUE
-                        </div>
-                      </div>
+                      <span className="loja-pedido-status-pill">Entregue</span>
                     </div>
                     
-                    {/* Products */}
-                    <div style={{ padding: '1rem' }}>
+                    {/* Lista de Produtos */}
+                    <div className="loja-pedido-products">
                       {deal.products && deal.products.map((prod, idx) => {
                         const catalogItem = catalog.find(c => c.sku === prod.sku);
                         return (
-                          <div key={idx} style={{ display: 'flex', gap: '1rem', marginBottom: idx !== deal.products.length - 1 ? '1rem' : '0', paddingBottom: idx !== deal.products.length - 1 ? '1rem' : '0', borderBottom: idx !== deal.products.length - 1 ? '1px solid #eee' : 'none' }}>
-                            <div style={{ width: '80px', height: '80px', border: '1px solid #eee', borderRadius: '4px', overflow: 'hidden' }}>
+                          <div key={idx} className="loja-pedido-prod-row">
+                            <div className="loja-pedido-thumb">
                               {catalogItem && catalogItem.imageUrl ? (
-                                <img src={catalogItem.imageUrl} alt={prod.name} style={{ width: '100%', height: '100%', objectFit: 'contain' }} />
+                                <img src={catalogItem.imageUrl} alt={prod.name} />
                               ) : (
-                                <div style={{ width: '100%', height: '100%', background: '#f5f5f5', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>📦</div>
+                                <Package size={24} style={{ color: '#94a3b8' }} />
                               )}
                             </div>
-                            <div style={{ flex: 1 }}>
-                              <div style={{ fontSize: '0.9rem', color: '#333', marginBottom: '0.25rem' }}>{prod.name}</div>
-                              <div style={{ fontSize: '0.8rem', color: '#757575' }}>x{prod.quantity}</div>
+                            <div style={{ flex: 1, minWidth: 0 }}>
+                              <div className="loja-pedido-prod-name">{prod.name}</div>
+                              <div className="loja-pedido-prod-qty">Qtd: {prod.quantity}</div>
                             </div>
-                            <div style={{ fontWeight: 'bold', color: '#ee4d2d' }}>
+                            <div className="loja-pedido-prod-price">
                               R$ {Number(prod.price || 0).toLocaleString('pt-BR', {minimumFractionDigits: 2, maximumFractionDigits: 2})}
                             </div>
                           </div>
@@ -2564,85 +2800,91 @@ function App() {
                       })}
                     </div>
                     
-                    {/* Footer / Total */}
-                    <div style={{ padding: '1rem', borderTop: '1px solid #eee', borderBottom: '1px solid #eee', display: 'flex', justifyContent: 'flex-end', alignItems: 'center', gap: '0.5rem' }}>
-                      <span style={{ fontSize: '0.9rem', color: '#333' }}>Total do Pedido:</span>
-                      <span style={{ fontSize: '1.25rem', color: '#ee4d2d', fontWeight: 'bold' }}>R$ {Number(deal.value).toLocaleString('pt-BR', {minimumFractionDigits: 2, maximumFractionDigits: 2})}</span>
+                    {/* Total do Pedido */}
+                    <div className="loja-pedido-total-row">
+                      <span>Total do Pedido</span>
+                      <strong>R$ {Number(deal.value || 0).toLocaleString('pt-BR', {minimumFractionDigits: 2, maximumFractionDigits: 2})}</strong>
                     </div>
                     
-                    {/* Actions */}
-                    <div style={{ padding: '1rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center', background: '#fafafa' }}>
-                      <div style={{ fontSize: '0.75rem', color: '#757575' }}>
-                        {deal.shippingStatus === 'Entregue' ? '' : 'Obrigado por comprar conosco!'}
-                      </div>
-                      <div style={{ display: 'flex', gap: '0.5rem' }}>
-                          <button 
-                            style={{ background: '#ee4d2d', color: 'white', border: 'none', padding: '0.5rem 1.5rem', borderRadius: '2px', cursor: 'pointer', fontWeight: 'bold' }}
-                            onClick={(e) => {
-                              e.preventDefault();
-                              e.stopPropagation();
-                              setShowMeusPedidosModal(false);
-                              setReviewForm({ 
-                                dealId: deal.id, 
-                                productId: deal.products?.[0]?.sku || '', 
-                                productName: deal.products?.[0]?.name || 'Produto',
-                                stars: 5, 
-                                comment: '', 
-                                photo: '' 
-                              });
-                            }}
-                          >
-                            Avaliar Agora
-                          </button>
-                          {(deal.nfePdfUrl || deal.chaveAcesso) && (
-                            deal.nfePdfUrl ? (
-                              <a
-                                href={deal.nfePdfUrl}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                style={{ background: '#0a8754', color: 'white', border: 'none', padding: '0.5rem 1rem', borderRadius: '2px', cursor: 'pointer', fontWeight: 'bold', textDecoration: 'none', display: 'inline-flex', alignItems: 'center', gap: '0.3rem' }}
-                              >
-                                <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-                                Baixar Nota Fiscal
-                              </a>
-                            ) : (
-                              <a
-                                href={`https://www.nfe.fazenda.gov.br/portal/consultaRecaptcha.aspx?tipoConteudo=XbSeqxE8pl8=&tipoConsulta=resumo&nfe=${deal.chaveAcesso}`}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                style={{ background: '#0a8754', color: 'white', border: 'none', padding: '0.5rem 1rem', borderRadius: '2px', cursor: 'pointer', fontWeight: 'bold', textDecoration: 'none', display: 'inline-flex', alignItems: 'center', gap: '0.3rem' }}
-                              >
-                                <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
-                                Ver Nota Fiscal
-                              </a>
-                            )
-                          )}
+                    {/* Ações organizadas em layout limpo de aplicativo */}
+                    <div className="loja-pedido-actions-box">
+                      <button 
+                        type="button"
+                        className="loja-btn-primary-pill"
+                        onClick={() => {
+                          setShowMeusPedidosModal(false);
+                          if (deal.products) {
+                            const newCart = [...cart];
+                            deal.products.forEach(p => {
+                              const exist = newCart.find(c => c.sku === p.sku);
+                              if (exist) exist.cartQuantity += p.quantity;
+                              else newCart.push({ ...catalog.find(c => c.sku === p.sku), cartQuantity: p.quantity });
+                            });
+                            setCart(newCart.filter(c => c.name));
+                            localStorage.setItem('vitrine_cart', JSON.stringify(newCart.filter(c => c.name)));
+                            setIsCartOpen(true);
+                          }
+                        }}
+                      >
+                        <ShoppingCart size={16} />
+                        <span>Comprar Novamente</span>
+                      </button>
+
+                      <div className="loja-order-actions-grid">
                         <button 
-                          style={{ background: '#ee4d2d', color: 'white', border: 'none', padding: '0.5rem 1rem', borderRadius: '2px', cursor: 'pointer', fontWeight: 'bold' }}
-                          onClick={() => { setShowMeusPedidosModal(false); setInternalChat({ dealId: deal.id, msg: '' }); }}
-                        >
-                          Abrir Atendimento (Chat)
-                        </button>
-                        <button 
-                          style={{ background: '#ee4d2d', color: 'white', border: 'none', padding: '0.5rem 1rem', borderRadius: '2px', cursor: 'pointer', fontWeight: 'bold' }}
-                          onClick={() => {
+                          type="button"
+                          className={`loja-btn-amber-pill ${hasReviewed ? 'reviewed' : ''}`}
+                          onClick={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
                             setShowMeusPedidosModal(false);
-                            if (deal.products) {
-                              const newCart = [...cart];
-                              deal.products.forEach(p => {
-                                const exist = newCart.find(c => c.sku === p.sku);
-                                if (exist) exist.cartQuantity += p.quantity;
-                                else newCart.push({ ...catalog.find(c => c.sku === p.sku), cartQuantity: p.quantity });
-                              });
-                              setCart(newCart.filter(c => c.name));
-                              localStorage.setItem('vitrine_cart', JSON.stringify(newCart.filter(c => c.name)));
-                              setIsCartOpen(true);
-                            }
+                            setReviewForm({ 
+                              dealId: deal.id, 
+                              productId: deal.products?.[0]?.sku || '', 
+                              productName: deal.products?.[0]?.name || 'Produto',
+                              stars: 5, 
+                              comment: '', 
+                              photo: '' 
+                            });
                           }}
                         >
-                          Comprar Novamente
+                          <Star size={15} />
+                          <span>{hasReviewed ? 'Avaliado' : 'Avaliar Agora'}</span>
+                        </button>
+
+                        <button 
+                          type="button"
+                          className="loja-btn-secondary-pill"
+                          onClick={() => { setShowMeusPedidosModal(false); setInternalChat({ dealId: deal.id, msg: '' }); }}
+                        >
+                          <MessageCircle size={15} />
+                          <span>Atendimento</span>
                         </button>
                       </div>
+
+                      {(deal.nfePdfUrl || deal.chaveAcesso) && (
+                        deal.nfePdfUrl ? (
+                          <a
+                            href={deal.nfePdfUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="loja-btn-green-pill"
+                          >
+                            <Download size={15} />
+                            <span>Baixar Nota Fiscal (PDF)</span>
+                          </a>
+                        ) : (
+                          <a
+                            href={`https://www.nfe.fazenda.gov.br/portal/consultaRecaptcha.aspx?tipoConteudo=XbSeqxE8pl8=&tipoConsulta=resumo&nfe=${deal.chaveAcesso}`}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="loja-btn-green-pill"
+                          >
+                            <FileText size={15} />
+                            <span>Consultar Nota Fiscal</span>
+                          </a>
+                        )
+                      )}
                     </div>
                   </div>
                 );
@@ -3235,19 +3477,104 @@ function App() {
         </div>
       )}
 
-      {/* Footer */}
-      <footer style={{
-        marginTop: 'auto',
-        textAlign: 'center',
-        padding: '2rem 1rem',
-        fontSize: '0.85rem',
-        color: 'var(--text-secondary)',
-        borderTop: '1px solid var(--glass-border)'
-      }}>
-        © 2026 Direitos Reservados GESTE
-      </footer>
+      {/* Footer (oculto no APK para manter visual limpo de aplicativo) */}
+      {!insideApp && (
+        <footer style={{
+          marginTop: 'auto',
+          textAlign: 'center',
+          padding: '2rem 1rem',
+          fontSize: '0.85rem',
+          color: 'var(--text-secondary)',
+          borderTop: '1px solid var(--glass-border)'
+        }}>
+          © 2026 Direitos Reservados GESTE
+        </footer>
+      )}
 
-    </>
+      {/* Barra Inferior Fixa da Loja: EXCLUSIVA do aplicativo Android (APK) */}
+      {insideApp && (
+        <nav className="loja-bottom-nav" aria-label="Navegação do aplicativo da loja">
+          <button
+            type="button"
+            className={`loja-bottom-nav-item ${activeTab !== 'ofertas' && activeTab !== 'conta' && !showMeusPedidosModal && !showMyProfile && !isCartOpen ? 'active' : ''}`}
+            onClick={() => {
+              setShowMeusPedidosModal(false);
+              setShowMyProfile(false);
+              setShowViewedHistoryModal(false);
+              setIsCartOpen(false);
+              setActiveTab('produtos');
+              setSelectedCategory('');
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            }}
+          >
+            <Home size={20} />
+            <span>Início</span>
+          </button>
+
+          <button
+            type="button"
+            className={`loja-bottom-nav-item ${activeTab === 'ofertas' && !showMeusPedidosModal && !showMyProfile && !isCartOpen ? 'active' : ''}`}
+            onClick={() => {
+              setShowMeusPedidosModal(false);
+              setShowMyProfile(false);
+              setShowViewedHistoryModal(false);
+              setIsCartOpen(false);
+              setActiveTab('ofertas');
+              setSelectedCategory('');
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            }}
+          >
+            <Tag size={20} />
+            <span>Ofertas</span>
+          </button>
+
+          <button
+            type="button"
+            className={`loja-bottom-nav-item ${isCartOpen ? 'active' : ''}`}
+            onClick={() => setIsCartOpen(true)}
+            style={{ position: 'relative' }}
+          >
+            <ShoppingCart size={20} />
+            <span>Carrinho</span>
+            {cart.length > 0 && (
+              <span className="loja-bottom-badge-num">{cart.reduce((a, c) => a + c.cartQuantity, 0)}</span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            className={`loja-bottom-nav-item ${showMyProfile || showMeusPedidosModal ? 'active' : ''}`}
+            onClick={() => {
+              setIsCartOpen(false);
+              setShowViewedHistoryModal(false);
+              setShowMyProfile(true);
+            }}
+            style={{ position: 'relative' }}
+          >
+            <Package size={20} />
+            <span>Compras</span>
+            {unreadDealsCount > 0 && <span className="loja-bottom-nav-dot" />}
+          </button>
+
+          <button
+            type="button"
+            className={`loja-bottom-nav-item ${activeTab === 'conta' && !showMyProfile && !showMeusPedidosModal && !isCartOpen ? 'active' : ''}`}
+            onClick={() => {
+              setShowMeusPedidosModal(false);
+              setShowMyProfile(false);
+              setShowViewedHistoryModal(false);
+              setIsCartOpen(false);
+              setActiveTab('conta');
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            }}
+          >
+            <User size={20} />
+            <span>Conta</span>
+          </button>
+        </nav>
+      )}
+
+    </div>
   );
 }
 
