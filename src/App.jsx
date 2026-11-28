@@ -1392,7 +1392,11 @@ function App() {
   };
 
   const proceedPaymentAfterGate = (mode, customerOverride = null, rawCpfOverride = '') => {
-    handleInfinitePayCheckout(customerOverride);
+    if (mode === 'CARD') {
+      setShowMpCardForm(true);
+    } else {
+      handleCheckout(customerOverride, rawCpfOverride);
+    }
   };
 
   // Gate progressivo do Checkout: verifica e-mail + exige CPF criptografado e endereço na 1ª compra
@@ -3837,9 +3841,11 @@ function App() {
                           <div style={{ fontSize: '0.72rem', color: '#64748b', marginTop: '2px' }}>Crédito em até 12x</div>
                         </button>
                       </div>
-                      <div style={{ fontSize: '0.74rem', color: '#64748b', marginTop: '0.6rem', lineHeight: 1.4 }}>
-                        Pagamento 100% criptografado com opção de PIX ou Cartão em até 12x.
-                      </div>
+                    <div style={{ fontSize: '0.74rem', color: '#64748b', marginTop: '0.6rem', lineHeight: 1.4 }}>
+                      {checkoutMethod === 'PIX'
+                        ? 'O QR Code e o código Copia e Cola aparecem na hora aqui na tela, com aprovação automática.'
+                        : 'Pagamento seguro em até 12x direto na tela, com dados protegidos por criptografia.'}
+                    </div>
                     </div>
 
                     {/* Resumo de Valores */}
@@ -3877,11 +3883,11 @@ function App() {
                   <button
                     type="button"
                     className="btn-primary"
-                    onClick={() => startProtectedCheckout('INFINITEPAY')}
-                    disabled={cart.length === 0 || infinitePayLoading || isPixLoading || isCardLoading}
+                    onClick={() => startProtectedCheckout(checkoutMethod === 'Cartão de Crédito' ? 'CARD' : 'PIX')}
+                    disabled={cart.length === 0 || isPixLoading || isCardLoading}
                     style={{ padding: '0.85rem 1.35rem', borderRadius: '12px', fontSize: '0.94rem', fontWeight: 700, display: 'inline-flex', alignItems: 'center', gap: '0.5rem' }}
                   >
-                    {infinitePayLoading ? 'Preparando pagamento...' : 'Finalizar Pedido'}
+                    {isPixLoading ? 'Gerando PIX...' : 'Finalizar Pedido'}
                   </button>
                 </div>
               )}
@@ -5215,44 +5221,64 @@ function App() {
         </div>
       )}
 
-      {/* Pix Payment Modal */}
+      {/* Pix Payment Modal (QR Code + Copia e Cola direto na tela) */}
       {pixPayment && (
-        <div className="modal-overlay" style={{ zIndex: 1370 }}>
-          <div className="modal-content glass-panel" style={{ maxWidth: '400px', textAlign: 'center' }}>
-            <h2 style={{ color: 'var(--text-primary)', marginBottom: '1rem' }}>Pague via PIX</h2>
-            <p style={{ color: 'var(--text-secondary)', marginBottom: '1rem' }}>
-              Escaneie o QR Code abaixo com o aplicativo do seu banco para finalizar o pedido no valor de <strong>R$ {pixPayment.total.toLocaleString('pt-BR', {minimumFractionDigits: 2, maximumFractionDigits: 2})}</strong>.
-            </p>
-            <div style={{ background: 'white', padding: '1rem', borderRadius: '8px', display: 'inline-block', marginBottom: '1rem' }}>
-              <img src={`data:image/jpeg;base64,${pixPayment.qrCodeBase64}`} alt="QR Code PIX" style={{ width: '200px', height: '200px' }} />
+        <div
+          className="modal-overlay"
+          style={{ position: 'fixed', inset: 0, background: 'rgba(15, 23, 42, 0.62)', backdropFilter: 'blur(4px)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '1rem', zIndex: 1370 }}
+        >
+          <div className="modal-content glass-panel" style={{ maxWidth: '410px', width: '100%', textAlign: 'center', background: '#ffffff', borderRadius: '18px', padding: '1.5rem' }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '0.75rem' }}>
+              <h2 style={{ color: '#0f172a', margin: 0, fontSize: '1.15rem', fontWeight: 800 }}>Pague via PIX</h2>
+              <button
+                type="button"
+                className="close-btn"
+                onClick={() => setPixPayment(null)}
+                style={{ width: '32px', height: '32px', borderRadius: '8px', background: '#f8fafc', border: '1px solid #e2e8f0', cursor: 'pointer', fontSize: '1.2rem' }}
+              >
+                ×
+              </button>
             </div>
-            
-            <div style={{ marginBottom: '1.5rem', textAlign: 'left' }}>
-              <p style={{ color: 'var(--text-secondary)', fontSize: '0.9rem', marginBottom: '0.5rem' }}>Ou utilize a chave Copia e Cola:</p>
+            <p style={{ color: '#475569', fontSize: '0.86rem', margin: '0 0 1rem', lineHeight: 1.45 }}>
+              Escaneie o QR Code com o app do seu banco ou copie o código abaixo para pagar{' '}
+              <strong style={{ color: '#0f172a' }}>R$ {pixPayment.total.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</strong>.
+            </p>
+            <div style={{ background: '#ffffff', padding: '0.85rem', borderRadius: '14px', border: '1px solid #e2e8f0', display: 'inline-block', marginBottom: '1rem' }}>
+              <img src={`data:image/png;base64,${pixPayment.qrCodeBase64}`} alt="QR Code PIX" style={{ width: '210px', height: '210px', display: 'block' }} />
+            </div>
+
+            <div style={{ marginBottom: '1.15rem', textAlign: 'left' }}>
+              <p style={{ color: '#64748b', fontSize: '0.8rem', fontWeight: 600, marginBottom: '0.4rem' }}>PIX Copia e Cola:</p>
               <div style={{ display: 'flex', gap: '0.5rem' }}>
-                <input type="text" readOnly value={pixPayment.qrCode} style={{ flex: 1, padding: '0.5rem', fontSize: '0.8rem', borderRadius: '4px', border: '1px solid #ccc', background: '#f5f5f5', color: '#333' }} />
-                <button 
-                  className="btn-primary" 
-                  style={{ padding: '0.5rem 1rem', whiteSpace: 'nowrap' }}
+                <input
+                  type="text"
+                  readOnly
+                  value={pixPayment.qrCode}
+                  style={{ flex: 1, padding: '0.6rem 0.7rem', fontSize: '0.78rem', borderRadius: '10px', border: '1px solid #cbd5e1', background: '#f8fafc', color: '#0f172a' }}
+                />
+                <button
+                  type="button"
+                  className="btn-primary"
+                  style={{ padding: '0.6rem 0.95rem', borderRadius: '10px', whiteSpace: 'nowrap', fontWeight: 700 }}
                   onClick={() => {
-                    navigator.clipboard.writeText(pixPayment.qrCode);
-                    alert('Chave PIX copiada!');
+                    navigator.clipboard?.writeText(pixPayment.qrCode).catch(() => {});
+                    alert('Código PIX copiado! Cole no aplicativo do seu banco.');
                   }}
                 >
                   Copiar
                 </button>
               </div>
             </div>
-            
-            <div style={{ display: 'flex', justifyContent: 'center', gap: '1rem', alignItems: 'center' }}>
-              <div style={{ width: '20px', height: '20px', borderTopColor: 'var(--primary-color)', borderRightColor: 'transparent', borderBottomColor: 'transparent', borderLeftColor: 'transparent', borderStyle: 'solid', borderWidth: '3px', borderRadius: '50%', animation: 'spin 1s linear infinite' }}></div>
-              <span style={{ color: 'var(--text-secondary)', fontSize: '0.9rem' }}>Aguardando pagamento...</span>
+
+            <div style={{ display: 'flex', justifyContent: 'center', gap: '0.65rem', alignItems: 'center', background: '#fff7ed', border: '1px solid rgba(255,146,28,0.28)', borderRadius: '10px', padding: '0.65rem 0.85rem' }}>
+              <div style={{ width: '16px', height: '16px', borderTopColor: '#FF921C', borderRightColor: 'transparent', borderBottomColor: 'transparent', borderLeftColor: 'transparent', borderStyle: 'solid', borderWidth: '2.5px', borderRadius: '50%', animation: 'spin 1s linear infinite', flexShrink: 0 }}></div>
+              <span style={{ color: '#9a3412', fontSize: '0.8rem', fontWeight: 600 }}>Aguardando confirmação automática...</span>
             </div>
             <style>{`
               @keyframes spin { 0% { transform: rotate(0deg); } 100% { transform: rotate(360deg); } }
             `}</style>
-            
-            <div style={{ marginTop: '2rem' }}>
+
+            <div style={{ marginTop: '1rem' }}>
               <button className="btn-secondary" onClick={() => setPixPayment(null)}>Cancelar Operação</button>
             </div>
           </div>
