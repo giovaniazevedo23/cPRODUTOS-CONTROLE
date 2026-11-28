@@ -2,6 +2,7 @@ import express from 'express';
 import cors from 'cors';
 import fetch from 'node-fetch';
 import crypto from 'crypto';
+import dns from 'dns';
 import path from 'path';
 import { fileURLToPath } from 'url';
 
@@ -70,6 +71,49 @@ app.use((req, res, next) => {
 
 app.use(cors());
 app.use(express.json());
+
+const COMMON_EMAIL_TYPOS = {
+  'gmial.com': 'gmail.com',
+  'gmal.com': 'gmail.com',
+  'gmaill.com': 'gmail.com',
+  'gmail.com.br': 'gmail.com',
+  'hotmial.com': 'hotmail.com',
+  'hotmal.com': 'hotmail.com',
+  'outlok.com': 'outlook.com',
+  'outllok.com': 'outlook.com',
+  'yaho.com': 'yahoo.com',
+  'yahoo.cm': 'yahoo.com',
+};
+
+// Validação real de formato e registros MX (servidor de e-mail) do domínio antes de enviar código OTP
+app.post('/api/auth/check-email-domain', async (req, res) => {
+  try {
+    const cleanEmail = String(req.body?.email || '').trim().toLowerCase();
+    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+    if (!emailRegex.test(cleanEmail)) {
+      return res.status(400).json({ valid: false, error: 'Formato de e-mail inválido. Verifique o endereço digitado.' });
+    }
+    const domain = cleanEmail.split('@')[1];
+    if (COMMON_EMAIL_TYPOS[domain]) {
+      return res.status(400).json({
+        valid: false,
+        error: `Domínio "${domain}" parece incorreto. Você quis dizer "@${COMMON_EMAIL_TYPOS[domain]}"?`
+      });
+    }
+    try {
+      const mxRecords = await dns.promises.resolveMx(domain);
+      if (!mxRecords || mxRecords.length === 0) {
+        return res.status(400).json({ valid: false, error: `O domínio "@${domain}" não possui servidor de e-mail válido.` });
+      }
+      return res.json({ valid: true, domain });
+    } catch (dnsErr) {
+      return res.status(400).json({ valid: false, error: `Não encontramos um servidor de e-mail válido para "@${domain}". Confira se digitou corretamente.` });
+    }
+  } catch (err) {
+    console.error('Erro check-email-domain:', err);
+    return res.json({ valid: true });
+  }
+});
 
 // Endpoint seguro de criptografia AES-256-GCM para CPF (chave fica 100% no servidor)
 app.post('/api/security/encrypt-cpf', (req, res) => {

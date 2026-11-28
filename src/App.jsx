@@ -2,7 +2,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import './App.css';
 
 import { collection, query, where, onSnapshot, getDoc, getDocs, doc, setDoc, updateDoc, deleteDoc } from 'firebase/firestore';
-import { createUserWithEmailAndPassword, signInWithEmailAndPassword, sendPasswordResetEmail, sendEmailVerification, signOut, deleteUser, onAuthStateChanged, GoogleAuthProvider, signInWithPopup } from 'firebase/auth';
+import { createUserWithEmailAndPassword, signInWithEmailAndPassword, sendPasswordResetEmail, sendEmailVerification, signOut, deleteUser, onAuthStateChanged, GoogleAuthProvider, signInWithPopup, signInWithRedirect, getRedirectResult } from 'firebase/auth';
 import logo from './assets/logo.jpg';
 import { db, auth } from './firebase';
 import emailjs from '@emailjs/browser';
@@ -65,6 +65,16 @@ function App() {
   const [pendingCheckoutMode, setPendingCheckoutMode] = useState(null);
   const [checkoutForm, setCheckoutForm] = useState({ cpf: '', zip: '', address: '', neighborhood: '', city: '', state: '' });
   const [isSavingCheckoutData, setIsSavingCheckoutData] = useState(false);
+  // Verificação obrigatória por Código de 6 dígitos (OTP) no ato do cadastro
+  const [otpChallenge, setOtpChallenge] = useState(null); // { email, code, expiresAt, attempts, pendingData }
+  const [otpInput, setOtpInput] = useState('');
+  const [otpCooldown, setOtpCooldown] = useState(0);
+
+  useEffect(() => {
+    if (otpCooldown <= 0) return;
+    const t = setInterval(() => setOtpCooldown(c => (c > 0 ? c - 1 : 0)), 1000);
+    return () => clearInterval(t);
+  }, [otpCooldown]);
   const [urlStoreParam] = useState(() => {
     try {
       const p = new URLSearchParams(window.location.search);
@@ -361,19 +371,13 @@ function App() {
     }
   };
 
-  const handleGoogleLogin = async () => {
-    setAuthFeedback(null);
-    setIsAuthLoading(true);
-    try {
-      const provider = new GoogleAuthProvider();
-      provider.setCustomParameters({ prompt: 'select_account' });
-      const cred = await signInWithPopup(auth, provider);
-      const fbUser = cred.user;
-      const uid = fbUser.uid;
-      const cleanEmail = (fbUser.email || '').trim().toLowerCase();
-      setIsEmailVerified(true);
+  const completeGoogleSignIn = async (fbUser) => {
+    const uid = fbUser.uid;
+    const cleanEmail = (fbUser.email || '').trim().toLowerCase();
+    setIsEmailVerified(true);
 
-      let existingData = null;
+    let existingData = null;
+    try {
       const clientSnap = await getDoc(doc(db, 'clientes', uid));
       if (clientSnap.exists()) {
         existingData = clientSnap.data();
@@ -381,32 +385,37 @@ function App() {
         const custSnap = await getDoc(doc(db, 'customers', uid));
         if (custSnap.exists()) existingData = custSnap.data();
       }
+    } catch (readErr) {
+      console.warn('Leitura prévia de perfil Google:', readErr?.code || readErr);
+    }
 
-      const effectiveCnpj = resolvedCompanyFromUrl?.cnpj || existingData?.cnpj || loginForm.cnpj || companies[0]?.cnpj || '';
-      const companyId = effectiveCnpj.replace(/\D/g, '') || 'default';
-      const nowIso = new Date().toISOString();
+    const effectiveCnpj = resolvedCompanyFromUrl?.cnpj || existingData?.cnpj || loginForm.cnpj || companies[0]?.cnpj || '00.000.000/0001-00';
+    const companyId = effectiveCnpj.replace(/\D/g, '') || 'default';
+    const nowIso = new Date().toISOString();
 
-      const mergedProfile = {
-        uid,
-        name: existingData?.name || fbUser.displayName || cleanEmail.split('@')[0],
-        email: cleanEmail,
-        phone: existingData?.phone || '',
-        birthday: existingData?.birthday || '',
-        cpfMasked: existingData?.cpfMasked || maskCpfLocal(existingData?.cpf || ''),
-        cpfEncrypted: existingData?.cpfEncrypted || '',
-        cpfHash: existingData?.cpfHash || '',
-        cpf: existingData?.cpfMasked || existingData?.cpf || '',
-        cnpj: effectiveCnpj,
-        address: existingData?.address || '',
-        neighborhood: existingData?.neighborhood || '',
-        zip: existingData?.zip || '',
-        city: existingData?.city || '',
-        state: existingData?.state || '',
-        profileImage: existingData?.profileImage || fbUser.photoURL || '',
-        lgpdConsentAt: existingData?.lgpdConsentAt || nowIso,
-        updatedAt: nowIso,
-      };
+    const mergedProfile = {
+      uid,
+      name: existingData?.name || fbUser.displayName || cleanEmail.split('@')[0],
+      email: cleanEmail,
+      phone: existingData?.phone || '',
+      birthday: existingData?.birthday || '',
+      cpfMasked: existingData?.cpfMasked || maskCpfLocal(existingData?.cpf || ''),
+      cpfEncrypted: existingData?.cpfEncrypted || '',
+      cpfHash: existingData?.cpfHash || '',
+      cpf: existingData?.cpfMasked || existingData?.cpf || '',
+      cnpj: effectiveCnpj,
+      address: existingData?.address || '',
+      neighborhood: existingData?.neighborhood || '',
+      zip: existingData?.zip || '',
+      city: existingData?.city || '',
+      state: existingData?.state || '',
+      profileImage: existingData?.profileImage || fbUser.photoURL || '',
+      emailVerifiedByOtp: true,
+      lgpdConsentAt: existingData?.lgpdConsentAt || nowIso,
+      updatedAt: nowIso,
+    };
 
+    try {
       await setDoc(doc(db, 'clientes', uid), mergedProfile, { merge: true });
       await setDoc(doc(db, 'lojas', companyId, 'clientes', uid), {
         uid,
@@ -417,19 +426,210 @@ function App() {
         updatedAt: nowIso,
       }, { merge: true });
       await setDoc(doc(db, 'customers', uid), mergedProfile, { merge: true });
+    } catch (writeErr) {
+      console.warn('Aviso ao persistir perfil Google no Firestore:', writeErr?.code || writeErr);
+    }
 
-      setCustomerInfo(mergedProfile);
+    setCustomerInfo(mergedProfile);
+  };
+
+  useEffect(() => {
+    getRedirectResult(auth)
+      .then((res) => {
+        if (res && res.user) {
+          completeGoogleSignIn(res.user);
+        }
+      })
+      .catch((err) => {
+        if (err && err.code) {
+          console.error('Google redirect error:', err);
+          setAuthFeedback({
+            type: 'error',
+            title: 'Erro no login com Google',
+            text: err.code === 'auth/unauthorized-domain'
+              ? `O domínio "${window.location.hostname}" ainda não está autorizado no Firebase Console (Authentication → Configurações → Domínios autorizados).`
+              : `Não foi possível concluir o acesso com Google (${err.code}).`
+          });
+        }
+      });
+  }, [companies.length]);
+
+  const handleGoogleLogin = async () => {
+    setAuthFeedback(null);
+    setIsAuthLoading(true);
+    try {
+      const provider = new GoogleAuthProvider();
+      provider.setCustomParameters({ prompt: 'select_account' });
+      const cred = await signInWithPopup(auth, provider);
+      await completeGoogleSignIn(cred.user);
     } catch (err) {
       console.error('Google Login error:', err);
-      if (err.code !== 'auth/popup-closed-by-user') {
-        setAuthFeedback({
-          type: 'error',
-          title: 'Não foi possível entrar com o Google',
-          text: err.code === 'auth/operation-not-allowed'
-            ? 'O login com Google ainda precisa ser ativado no Firebase Console (Authentication → Método de login → Google).'
-            : 'Falha ao autenticar com o Google. Você pode entrar normalmente com E-mail e Senha.'
-        });
+      if (err.code === 'auth/popup-blocked' || err.code === 'auth/cancelled-popup-request') {
+        try {
+          const provider = new GoogleAuthProvider();
+          provider.setCustomParameters({ prompt: 'select_account' });
+          await signInWithRedirect(auth, provider);
+          return;
+        } catch (redirErr) {
+          console.error('Redirect fallback error:', redirErr);
+        }
       }
+      if (err.code !== 'auth/popup-closed-by-user') {
+        let msg = `Falha ao autenticar com o Google (${err.code || 'erro desconhecido'}).`;
+        if (err.code === 'auth/operation-not-allowed') {
+          msg = 'O provedor Google precisa ser ativado no Firebase Console (Authentication → Método de login → Google → Ativar).';
+        } else if (err.code === 'auth/unauthorized-domain') {
+          msg = `Adicione o domínio "${window.location.hostname}" em Firebase Console → Authentication → Configurações → Domínios autorizados.`;
+        } else if (err.code === 'permission-denied') {
+          msg = 'O Firestore bloqueou a gravação do perfil. Publique o arquivo firestore.rules atualizado no Firebase Console.';
+        }
+        setAuthFeedback({ type: 'error', title: 'Não foi possível entrar com o Google', text: msg });
+      }
+    } finally {
+      setIsAuthLoading(false);
+    }
+  };
+
+  const generateSixDigitOtp = () => {
+    const arr = new Uint32Array(1);
+    window.crypto.getRandomValues(arr);
+    return String(100000 + (arr[0] % 900000));
+  };
+
+  const sendOtpCodeEmail = async (targetEmail, userName, code) => {
+    const formattedCode = `${code.slice(0, 3)} ${code.slice(3)}`;
+    const otpHtml = `
+      <div style="font-family: 'Segoe UI', Arial, sans-serif; color: #1F2937; max-width: 560px; margin: 0 auto; background: #ffffff; padding: 32px; border-radius: 14px; border-top: 5px solid #FF921C; box-shadow: 0 8px 24px rgba(0,0,0,0.08);">
+        <div style="text-align: center; margin-bottom: 24px;">
+          <img src="https://meucontrole-hbe8.onrender.com/favicon.jpg" alt="GESTE" style="width: 68px; height: 68px; border-radius: 14px; margin-bottom: 10px;" />
+          <h1 style="color: #FF921C; margin: 0; font-size: 24px; font-weight: 800;">GESTE Loja</h1>
+          <p style="color: #64748B; font-size: 13px; margin: 4px 0 0;">Confirmação de E-mail</p>
+        </div>
+        <p style="font-size: 15px; color: #374151;">Olá, <strong>${userName || 'Cliente'}</strong>,</p>
+        <p style="font-size: 15px; line-height: 1.6; color: #4B5563;">Para confirmar que este e-mail realmente pertence a você e concluir seu cadastro com segurança na <strong>GESTE Loja</strong>, digite o código abaixo no aplicativo ou site:</p>
+        <div style="background: #FFF7ED; border: 2px dashed #FF921C; border-radius: 12px; padding: 20px; text-align: center; margin: 24px 0;">
+          <div style="font-size: 12px; text-transform: uppercase; letter-spacing: 1.5px; color: #9A3412; font-weight: 700; margin-bottom: 6px;">Seu código de verificação</div>
+          <div style="font-size: 36px; font-weight: 800; letter-spacing: 6px; color: #111827;">${formattedCode}</div>
+          <div style="font-size: 12px; color: #64748B; margin-top: 8px;">Válido por 10 minutos • Não compartilhe este código</div>
+        </div>
+        <p style="font-size: 13px; color: #6B7280; text-align: center;">Se você não solicitou este cadastro, basta ignorar este e-mail — nenhuma conta será criada.</p>
+      </div>
+    `;
+    await emailjs.send(
+      'service_n2k30o9',
+      'template_tht2nks',
+      {
+        to_email: targetEmail,
+        subject: `${code} é o seu código de verificação — GESTE Loja`,
+        html_message: otpHtml
+      },
+      { publicKey: 'mNLHg4WMPI_KmzA8c' }
+    );
+  };
+
+  const handleResendRegisterOtp = async () => {
+    if (!otpChallenge || otpCooldown > 0) return;
+    setIsAuthLoading(true);
+    setAuthFeedback(null);
+    try {
+      const newCode = generateSixDigitOtp();
+      await sendOtpCodeEmail(otpChallenge.email, otpChallenge.pendingData.name, newCode);
+      setOtpChallenge(prev => ({ ...prev, code: newCode, expiresAt: Date.now() + 10 * 60 * 1000, attempts: 0 }));
+      setOtpCooldown(60);
+      setOtpInput('');
+      setAuthFeedback({
+        type: 'success',
+        title: 'Novo código enviado!',
+        text: `Enviamos um novo código de 6 dígitos para ${otpChallenge.email}. Confira sua Caixa de Entrada e Spam.`
+      });
+    } catch (err) {
+      console.error(err);
+      setAuthFeedback({ type: 'error', title: 'Erro ao reenviar', text: 'Não foi possível reenviar o código agora. Tente em instantes.' });
+    } finally {
+      setIsAuthLoading(false);
+    }
+  };
+
+  const handleConfirmRegisterOtp = async (e) => {
+    e.preventDefault();
+    if (!otpChallenge) return;
+    setAuthFeedback(null);
+
+    const typed = otpInput.replace(/\D/g, '');
+    if (typed.length !== 6) {
+      setAuthFeedback({ type: 'error', title: 'Código incompleto', text: 'Digite todos os 6 dígitos enviados para o seu e-mail.' });
+      return;
+    }
+    if (Date.now() > otpChallenge.expiresAt) {
+      setAuthFeedback({ type: 'error', title: 'Código expirado', text: 'Este código venceu após 10 minutos. Clique em "Reenviar código" para receber um novo.' });
+      return;
+    }
+    if (otpChallenge.attempts >= 5) {
+      setAuthFeedback({ type: 'error', title: 'Limite de tentativas excedido', text: 'Por segurança, clique em "Reenviar código" para gerar um novo código de 6 dígitos.' });
+      return;
+    }
+    if (typed !== otpChallenge.code) {
+      const nextAttempts = otpChallenge.attempts + 1;
+      setOtpChallenge(prev => ({ ...prev, attempts: nextAttempts }));
+      setAuthFeedback({
+        type: 'error',
+        title: 'Código incorreto',
+        text: `O código digitado não confere. Tentativas restantes: ${Math.max(0, 5 - nextAttempts)}.`
+      });
+      return;
+    }
+
+    // Código 100% validado! Agora sim cria a conta no Firebase Auth e grava no banco de dados
+    const p = otpChallenge.pendingData;
+    setIsAuthLoading(true);
+    try {
+      const cred = await createUserWithEmailAndPassword(auth, p.email, p.password);
+      const uid = cred.user.uid;
+      setIsEmailVerified(true);
+
+      const nowIso = new Date().toISOString();
+      const companyId = p.targetCnpj.replace(/\D/g, '') || 'default';
+      const customerObj = {
+        uid,
+        name: p.name,
+        email: p.email,
+        phone: p.phone,
+        birthday: p.birthday || '',
+        cnpj: p.targetCnpj,
+        cpf: '',
+        cpfMasked: '',
+        cpfEncrypted: '',
+        cpfHash: '',
+        emailVerifiedByOtp: true,
+        emailVerifiedAt: nowIso,
+        lgpdConsentAt: nowIso,
+        createdAt: nowIso,
+      };
+
+      await setDoc(doc(db, 'clientes', uid), customerObj, { merge: true });
+      await setDoc(doc(db, 'lojas', companyId, 'clientes', uid), {
+        uid,
+        name: customerObj.name,
+        email: customerObj.email,
+        phone: customerObj.phone,
+        birthday: customerObj.birthday,
+        cnpj: p.targetCnpj,
+        emailVerifiedByOtp: true,
+        lgpdConsentAt: nowIso,
+        createdAt: nowIso,
+      }, { merge: true });
+      await setDoc(doc(db, 'customers', uid), customerObj, { merge: true });
+
+      setOtpChallenge(null);
+      setOtpInput('');
+      setCustomerInfo(customerObj);
+      setProfileData({ name: customerObj.name, email: customerObj.email, phone: customerObj.phone, birthday: customerObj.birthday || '', address: '', neighborhood: '', zip: '', city: '', state: '', profileImage: '' });
+    } catch (err) {
+      console.error('Erro ao criar conta pós-OTP:', err);
+      let msg = `Erro ao criar conta (${err.code || err.message}).`;
+      if (err.code === 'auth/email-already-in-use') msg = 'Este e-mail já está cadastrado. Volte para "Já sou cliente" ou clique em "Esqueci minha senha".';
+      else if (err.code === 'auth/weak-password') msg = 'A senha precisa ter no mínimo 6 caracteres.';
+      setAuthFeedback({ type: 'error', title: 'Não foi possível concluir o cadastro', text: msg });
     } finally {
       setIsAuthLoading(false);
     }
@@ -524,113 +724,58 @@ function App() {
 
       setIsAuthLoading(true);
       try {
-        const cred = await createUserWithEmailAndPassword(auth, cleanEmail, cleanPassword);
-        const uid = cred.user.uid;
-
-        // Dispara verificação de e-mail em português
+        // 1) Validação real de domínio e registros MX no servidor
         try {
-          auth.languageCode = 'pt-BR';
-          await sendEmailVerification(cred.user);
-        } catch (verErr) {
-          console.warn('Erro ao enviar verificação de e-mail:', verErr);
+          const domRes = await fetch('/api/auth/check-email-domain', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ email: cleanEmail }),
+          });
+          const domData = await domRes.json();
+          if (!domRes.ok || domData.valid === false) {
+            setAuthFeedback({
+              type: 'error',
+              title: 'E-mail inválido ou inexistente',
+              text: domData.error || 'O domínio deste e-mail não foi encontrado. Confira se digitou corretamente.'
+            });
+            setIsAuthLoading(false);
+            return;
+          }
+        } catch (mxErr) {
+          console.warn('MX check fallback:', mxErr);
         }
-        setIsEmailVerified(false);
 
-        const nowIso = new Date().toISOString();
-        const companyId = targetCnpj.replace(/\D/g, '') || 'default';
-        const customerObj = {
-          uid,
-          name: loginForm.name.trim(),
+        // 2) Gera e envia código OTP de 6 dígitos ANTES de criar a conta
+        const code = generateSixDigitOtp();
+        await sendOtpCodeEmail(cleanEmail, loginForm.name.trim(), code);
+        setOtpChallenge({
           email: cleanEmail,
-          phone: loginForm.phone.trim(),
-          birthday: loginForm.birthday || '',
-          cnpj: targetCnpj,
-          cpf: '',
-          cpfMasked: '',
-          cpfEncrypted: '',
-          cpfHash: '',
-          lgpdConsentAt: nowIso,
-          createdAt: nowIso,
-        };
-
-        // 1) Cadastro global seguro: clientes/{uid}
-        await setDoc(doc(db, 'clientes', uid), customerObj, { merge: true });
-        // 2) Vínculo isolado com a loja: lojas/{empresaId}/clientes/{uid}
-        await setDoc(doc(db, 'lojas', companyId, 'clientes', uid), {
-          uid,
-          name: customerObj.name,
-          email: customerObj.email,
-          phone: customerObj.phone,
-          birthday: customerObj.birthday,
-          cnpj: targetCnpj,
-          lgpdConsentAt: nowIso,
-          createdAt: nowIso,
-        }, { merge: true });
-        // 3) Compatibilidade com painel do gestor (sem CPF aberto)
-        await setDoc(doc(db, 'customers', uid), customerObj, { merge: true });
-
-        try {
-          const welcomeHtml = `
-            <div style="font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; color: #1F2937; max-width: 600px; margin: 0 auto; background: #ffffff; padding: 30px; border-radius: 12px; box-shadow: 0 8px 24px rgba(0,0,0,0.08); border-top: 5px solid #FF921C;">
-              <div style="text-align: center; margin-bottom: 25px;">
-                <img src="https://meucontrole-hbe8.onrender.com/favicon.jpg" alt="Logo GESTE" style="width: 80px; height: 80px; border-radius: 16px; margin-bottom: 15px; box-shadow: 0 4px 10px rgba(0,0,0,0.1);" />
-                <h1 style="color: #FF921C; margin: 0; font-size: 28px; font-weight: 800; letter-spacing: -0.5px;">GESTE</h1>
-              </div>
-              <p style="font-size: 16px; color: #374151;">Olá, <strong>${loginForm.name}</strong>,</p>
-              <p style="font-size: 16px; line-height: 1.6; color: #4B5563;">Seja muito bem-vindo(a)! É um prazer enorme ter você com a gente. 🥰</p>
-              <p style="font-size: 16px; line-height: 1.6; color: #4B5563;">A GESTE é o seu mais novo destino para fazer compras de forma prática, rápida e segura. Nós reunimos diversas lojas incríveis em um só lugar para que você tenha a melhor experiência possível na hora de encontrar exatamente o que procura.</p>
-              
-              <div style="background: #F3F4F6; padding: 20px; border-radius: 8px; margin: 25px 0;">
-                  <p style="font-size: 16px; margin-top: 0; font-weight: 600;">Ao acessar o nosso painel, você tem o mundo na palma da mão:</p>
-                  <ul style="font-size: 15px; line-height: 1.7; color: #374151; padding-left: 20px; margin-bottom: 0;">
-                    <li>🏪 <strong>Escolha suas lojas favoritas:</strong> Navegue por diferentes estabelecimentos e escolha de qual loja você quer comprar hoje.</li>
-                    <li>👀 <strong>Explore catálogos completos:</strong> Veja fotos, preços e todos os detalhes dos produtos.</li>
-                    <li>🛒 <strong>Compre com facilidade:</strong> Tudo em um ambiente pensado para que a sua compra seja simples, do início ao fim.</li>
-                  </ul>
-              </div>
-
-              <p style="font-size: 16px; text-align: center; margin-top: 30px; font-weight: 600;">Pronto para encontrar o que você procura?</p>
-              
-              <div style="text-align: center; margin: 25px 0 35px 0;">
-                <a href="https://geste.onrender.com" style="background-color: #FF921C; color: #ffffff; text-decoration: none; padding: 14px 28px; border-radius: 8px; font-weight: bold; font-size: 16px; display: inline-block; box-shadow: 0 4px 6px rgba(255, 146, 28, 0.3);">Explorar Lojas e Produtos</a>
-              </div>
-              
-              <hr style="border: none; border-top: 1px solid #E5E7EB; margin: 30px 0;" />
-              
-              <p style="font-size: 14px; color: #6B7280; text-align: center;">Se tiver qualquer dúvida durante a navegação, nossa equipe está pronta para te ajudar. É só responder a este e-mail.</p>
-              <p style="font-size: 16px; font-weight: bold; color: #1F2937; text-align: center; margin-top: 20px;">Desejamos a você excelentes compras! 🎁</p>
-              
-              <div style="text-align: center; font-size: 12px; color: #9CA3AF; margin-top: 20px;">
-                Equipe GESTE 💙 | <a href="https://geste.onrender.com" style="color: #FF921C; text-decoration: none;">Acesse nosso site</a>
-              </div>
-            </div>
-          `;
-
-          await emailjs.send(
-            'service_n2k30o9',
-            'template_tht2nks',
-            {
-              to_email: loginForm.email,
-              subject: '🎉 Que bom ter você aqui! Descubra as melhores lojas na GESTE 🛍️',
-              html_message: welcomeHtml
-            },
-            {
-              publicKey: 'mNLHg4WMPI_KmzA8c'
-            }
-          );
-        } catch (emailErr) {
-          console.error("Erro ao enviar email de boas-vindas:", emailErr);
-        }
-
-        setCustomerInfo(customerObj);
-        setProfileData({ name: customerObj.name, email: customerObj.email, phone: customerObj.phone, birthday: customerObj.birthday || '', address: '', neighborhood: '', zip: '', city: '', state: '', profileImage: '' });
+          code,
+          expiresAt: Date.now() + 10 * 60 * 1000,
+          attempts: 0,
+          pendingData: {
+            name: loginForm.name.trim(),
+            email: cleanEmail,
+            password: cleanPassword,
+            phone: loginForm.phone.trim(),
+            birthday: loginForm.birthday || '',
+            targetCnpj,
+          }
+        });
+        setOtpInput('');
+        setOtpCooldown(60);
+        setAuthFeedback({
+          type: 'success',
+          title: 'Código de 6 dígitos enviado!',
+          text: `Enviamos um código de verificação para ${cleanEmail}. Digite o código abaixo para confirmar que este e-mail é seu e concluir o cadastro (verifique também a pasta Spam).`
+        });
       } catch (err) {
-        console.error('Erro ao criar conta:', err);
-        let msg = 'Erro ao criar conta. Verifique os dados e tente novamente.';
-        if (err.code === 'auth/email-already-in-use') msg = 'Este e-mail já está cadastrado. Volte para "Já sou cliente" ou clique em "Esqueci minha senha".';
-        else if (err.code === 'auth/weak-password') msg = 'A senha precisa ter no mínimo 6 caracteres.';
-        else if (err.code === 'auth/invalid-email') msg = 'O e-mail informado não é válido.';
-        setAuthFeedback({ type: 'error', title: 'Não foi possível criar a conta', text: msg });
+        console.error('Erro ao enviar OTP:', err);
+        setAuthFeedback({
+          type: 'error',
+          title: 'Não foi possível enviar o código',
+          text: 'Verifique se o e-mail foi digitado corretamente e se você está conectado à internet.'
+        });
       } finally {
         setIsAuthLoading(false);
       }
@@ -824,7 +969,8 @@ function App() {
 
   // Gate progressivo do Checkout: verifica e-mail + exige CPF criptografado e endereço na 1ª compra
   const startProtectedCheckout = async (mode) => {
-    if (auth.currentUser) {
+    const verifiedByOtp = !!customerInfo?.emailVerifiedByOtp;
+    if (auth.currentUser && !verifiedByOtp) {
       try {
         await auth.currentUser.reload();
         setIsEmailVerified(!!auth.currentUser.emailVerified);
@@ -1511,6 +1657,54 @@ function App() {
                   </div>
                 )}
 
+                {otpChallenge ? (
+                  <form onSubmit={handleConfirmRegisterOtp}>
+                    <div style={{ background: '#fff7ed', border: '1px solid rgba(255, 146, 28, 0.35)', borderRadius: '14px', padding: '1rem', marginBottom: '1.25rem', textAlign: 'center' }}>
+                      <div style={{ fontSize: '0.82rem', color: '#9a3412', fontWeight: 700, marginBottom: '0.25rem' }}>Verificação obrigatória de e-mail</div>
+                      <div style={{ fontSize: '0.84rem', color: '#475569' }}>
+                        Digite o código de <strong>6 dígitos</strong> enviado para:<br />
+                        <strong style={{ color: '#111827' }}>{otpChallenge.email}</strong>
+                      </div>
+                    </div>
+
+                    <div className="form-group login-field">
+                      <label style={{ textAlign: 'center', display: 'block' }}>Código de 6 dígitos</label>
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        maxLength={6}
+                        required
+                        autoFocus
+                        placeholder="000000"
+                        value={otpInput}
+                        onChange={e => setOtpInput(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                        style={{ textAlign: 'center', fontSize: '1.75rem', fontWeight: 800, letterSpacing: '0.45em', padding: '0.9rem' }}
+                      />
+                    </div>
+
+                    <button type="submit" disabled={isAuthLoading || otpInput.length !== 6} className="btn-primary login-submit-btn">
+                      {isAuthLoading ? 'Confirmando...' : 'Confirmar Código e Criar Conta'}
+                    </button>
+
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '1rem', gap: '0.5rem' }}>
+                      <button
+                        type="button"
+                        disabled={otpCooldown > 0 || isAuthLoading}
+                        onClick={handleResendRegisterOtp}
+                        style={{ background: 'none', border: 'none', color: otpCooldown > 0 ? '#94a3b8' : 'var(--primary-color)', fontWeight: 600, fontSize: '0.84rem', cursor: otpCooldown > 0 ? 'default' : 'pointer', padding: 0 }}
+                      >
+                        {otpCooldown > 0 ? `Reenviar em ${otpCooldown}s` : 'Reenviar código'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => { setOtpChallenge(null); setOtpInput(''); setAuthFeedback(null); }}
+                        style={{ background: 'none', border: 'none', color: '#64748b', fontWeight: 600, fontSize: '0.84rem', cursor: 'pointer', padding: 0, textDecoration: 'underline' }}
+                      >
+                        Alterar e-mail
+                      </button>
+                    </div>
+                  </form>
+                ) : (
                 <form onSubmit={handleLogin}>
                   {loginMode === 'register' && (
                     <div className="form-group login-field">
@@ -1704,6 +1898,7 @@ function App() {
                     </>
                   )}
                 </form>
+                )}
               </div>
             </div>
             {!insideApp && <div className="responsive-admin-login-image"></div>}
@@ -2185,8 +2380,8 @@ function App() {
 
       <div className="app-container vitrine-app-container">
 
-      {/* Aviso discreto de verificação de e-mail (não bloqueia navegação, exige confirmação no checkout) */}
-      {auth.currentUser && !isEmailVerified && (
+      {/* Aviso discreto de verificação de e-mail (para contas antigas ainda não verificadas via OTP) */}
+      {auth.currentUser && !isEmailVerified && !customerInfo?.emailVerifiedByOtp && (
         <div
           style={{
             background: '#fffbeb',
