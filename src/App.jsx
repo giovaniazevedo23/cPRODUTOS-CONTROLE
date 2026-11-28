@@ -2,7 +2,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import './App.css';
 
 import { collection, query, where, onSnapshot, getDoc, getDocs, doc, setDoc, updateDoc, deleteDoc } from 'firebase/firestore';
-import { createUserWithEmailAndPassword, signInWithEmailAndPassword, sendPasswordResetEmail, sendEmailVerification, signOut, deleteUser, onAuthStateChanged } from 'firebase/auth';
+import { createUserWithEmailAndPassword, signInWithEmailAndPassword, sendPasswordResetEmail, sendEmailVerification, signOut, deleteUser, onAuthStateChanged, GoogleAuthProvider, signInWithPopup } from 'firebase/auth';
 import logo from './assets/logo.jpg';
 import { db, auth } from './firebase';
 import emailjs from '@emailjs/browser';
@@ -358,6 +358,80 @@ function App() {
       }
     } catch (err) {
       console.error(err);
+    }
+  };
+
+  const handleGoogleLogin = async () => {
+    setAuthFeedback(null);
+    setIsAuthLoading(true);
+    try {
+      const provider = new GoogleAuthProvider();
+      provider.setCustomParameters({ prompt: 'select_account' });
+      const cred = await signInWithPopup(auth, provider);
+      const fbUser = cred.user;
+      const uid = fbUser.uid;
+      const cleanEmail = (fbUser.email || '').trim().toLowerCase();
+      setIsEmailVerified(true);
+
+      let existingData = null;
+      const clientSnap = await getDoc(doc(db, 'clientes', uid));
+      if (clientSnap.exists()) {
+        existingData = clientSnap.data();
+      } else {
+        const custSnap = await getDoc(doc(db, 'customers', uid));
+        if (custSnap.exists()) existingData = custSnap.data();
+      }
+
+      const effectiveCnpj = resolvedCompanyFromUrl?.cnpj || existingData?.cnpj || loginForm.cnpj || companies[0]?.cnpj || '';
+      const companyId = effectiveCnpj.replace(/\D/g, '') || 'default';
+      const nowIso = new Date().toISOString();
+
+      const mergedProfile = {
+        uid,
+        name: existingData?.name || fbUser.displayName || cleanEmail.split('@')[0],
+        email: cleanEmail,
+        phone: existingData?.phone || '',
+        birthday: existingData?.birthday || '',
+        cpfMasked: existingData?.cpfMasked || maskCpfLocal(existingData?.cpf || ''),
+        cpfEncrypted: existingData?.cpfEncrypted || '',
+        cpfHash: existingData?.cpfHash || '',
+        cpf: existingData?.cpfMasked || existingData?.cpf || '',
+        cnpj: effectiveCnpj,
+        address: existingData?.address || '',
+        neighborhood: existingData?.neighborhood || '',
+        zip: existingData?.zip || '',
+        city: existingData?.city || '',
+        state: existingData?.state || '',
+        profileImage: existingData?.profileImage || fbUser.photoURL || '',
+        lgpdConsentAt: existingData?.lgpdConsentAt || nowIso,
+        updatedAt: nowIso,
+      };
+
+      await setDoc(doc(db, 'clientes', uid), mergedProfile, { merge: true });
+      await setDoc(doc(db, 'lojas', companyId, 'clientes', uid), {
+        uid,
+        name: mergedProfile.name,
+        email: mergedProfile.email,
+        phone: mergedProfile.phone,
+        cnpj: effectiveCnpj,
+        updatedAt: nowIso,
+      }, { merge: true });
+      await setDoc(doc(db, 'customers', uid), mergedProfile, { merge: true });
+
+      setCustomerInfo(mergedProfile);
+    } catch (err) {
+      console.error('Google Login error:', err);
+      if (err.code !== 'auth/popup-closed-by-user') {
+        setAuthFeedback({
+          type: 'error',
+          title: 'Não foi possível entrar com o Google',
+          text: err.code === 'auth/operation-not-allowed'
+            ? 'O login com Google ainda precisa ser ativado no Firebase Console (Authentication → Método de login → Google).'
+            : 'Falha ao autenticar com o Google. Você pode entrar normalmente com E-mail e Senha.'
+        });
+      }
+    } finally {
+      setIsAuthLoading(false);
     }
   };
 
@@ -1589,6 +1663,46 @@ function App() {
                   <button type="submit" disabled={isAuthLoading} className="btn-primary login-submit-btn">
                     {isAuthLoading ? 'Aguarde...' : (loginMode === 'login' ? 'Entrar no Catálogo' : 'Criar Conta Grátis')}
                   </button>
+
+                  {/* Botão Entrar com Google (somente na Web — oculto dentro do WebView APK pois o Google bloqueia OAuth em WebView) */}
+                  {!insideApp && (
+                    <>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', margin: '1.25rem 0' }}>
+                        <div style={{ flex: 1, height: '1px', background: '#e2e8f0' }} />
+                        <span style={{ fontSize: '0.78rem', color: '#94a3b8', fontWeight: 500 }}>ou</span>
+                        <div style={{ flex: 1, height: '1px', background: '#e2e8f0' }} />
+                      </div>
+                      <button
+                        type="button"
+                        disabled={isAuthLoading}
+                        onClick={handleGoogleLogin}
+                        style={{
+                          width: '100%',
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          gap: '0.65rem',
+                          padding: '0.88rem 1rem',
+                          borderRadius: '12px',
+                          border: '1px solid #cbd5e1',
+                          background: '#ffffff',
+                          color: '#1f2937',
+                          fontWeight: 600,
+                          fontSize: '0.94rem',
+                          cursor: 'pointer',
+                          boxShadow: '0 1px 3px rgba(15, 23, 42, 0.06)',
+                        }}
+                      >
+                        <svg width="18" height="18" viewBox="0 0 24 24">
+                          <path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"/>
+                          <path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"/>
+                          <path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z"/>
+                          <path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z"/>
+                        </svg>
+                        <span>Continuar com Google</span>
+                      </button>
+                    </>
+                  )}
                 </form>
               </div>
             </div>
