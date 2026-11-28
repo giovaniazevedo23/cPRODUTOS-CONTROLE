@@ -70,6 +70,29 @@ function App() {
   const [otpInput, setOtpInput] = useState('');
   const [otpCooldown, setOtpCooldown] = useState(0);
 
+  // Sistema de Notificações (Celular + Central dentro do App)
+  const [storeNotifications, setStoreNotifications] = useState([]);
+  const [showNotificationsModal, setShowNotificationsModal] = useState(false);
+  const [notificationsEnabled, setNotificationsEnabled] = useState(() => {
+    try {
+      if (typeof window !== 'undefined' && window.GesteAndroid?.isNotificationsEnabled) {
+        return !!window.GesteAndroid.isNotificationsEnabled();
+      }
+      if (typeof window !== 'undefined' && 'Notification' in window) {
+        return Notification.permission === 'granted' && localStorage.getItem('vitrine_notif_enabled') !== 'false';
+      }
+    } catch {}
+    return false;
+  });
+  const [notifBannerDismissed, setNotifBannerDismissed] = useState(() => {
+    try { return localStorage.getItem('vitrine_notif_banner_dismissed') === '1'; } catch { return false; }
+  });
+  const [lastNotifReadMs, setLastNotifReadMs] = useState(() => {
+    try { return Number(localStorage.getItem('vitrine_notif_last_read_ms') || 0); } catch { return 0; }
+  });
+  const sessionStartMsRef = useRef(Date.now());
+  const pushedNotifIdsRef = useRef(new Set());
+
   useEffect(() => {
     if (otpCooldown <= 0) return;
     const t = setInterval(() => setOtpCooldown(c => (c > 0 ? c - 1 : 0)), 1000);
@@ -217,6 +240,121 @@ function App() {
 
   const hasNfeNotification = customerInfo ? deals.some(d => isCustomerDeal(d) && d.nfeNotification) : false;
 
+  const unreadStoreNotifsCount = storeNotifications.filter(n => (Number(n.createdAtMs) || 0) > lastNotifReadMs).length;
+  const totalUnreadBellCount = unreadStoreNotifsCount + (hasNfeNotification ? 1 : 0);
+
+  const triggerDeviceNotification = (notif) => {
+    if (!notif || !notificationsEnabled) return;
+    const notifId = notif.id || String(notif.createdAtMs || Date.now());
+    if (pushedNotifIdsRef.current.has(notifId)) return;
+    pushedNotifIdsRef.current.add(notifId);
+    try {
+      if (window.GesteAndroid?.showNotification) {
+        window.GesteAndroid.showNotification(notifId, notif.title || 'GESTE Loja', notif.body || '', notif.type || 'promo');
+        return;
+      }
+      if ('Notification' in window && Notification.permission === 'granted') {
+        const n = new Notification(notif.title || 'GESTE Loja', {
+          body: notif.body || '',
+          icon: logo,
+          tag: notifId
+        });
+        n.onclick = () => {
+          window.focus();
+          setShowNotificationsModal(true);
+        };
+      }
+    } catch (err) {
+      console.warn('Falha ao disparar notificação no dispositivo:', err);
+    }
+  };
+
+  const handleOpenNotificationsCenter = () => {
+    setShowNotificationsModal(true);
+    const now = Date.now();
+    setLastNotifReadMs(now);
+    try { localStorage.setItem('vitrine_notif_last_read_ms', String(now)); } catch {}
+  };
+
+  const handleToggleNotifications = async (desiredState) => {
+    const target = typeof desiredState === 'boolean' ? desiredState : !notificationsEnabled;
+    if (window.GesteAndroid?.setNotificationsEnabled) {
+      if (customerInfo?.cnpj && window.GesteAndroid?.setWatchedCompanyCnpj) {
+        window.GesteAndroid.setWatchedCompanyCnpj(customerInfo.cnpj);
+      }
+      window.GesteAndroid.setNotificationsEnabled(target);
+      if (!target) {
+        setNotificationsEnabled(false);
+        try { localStorage.setItem('vitrine_notif_enabled', 'false'); } catch {}
+      }
+      return;
+    }
+
+    if (insideApp) {
+      alert('Para receber notificações direto na barra do celular mesmo fora do app, atualize o aplicativo GESTE Loja para a nova versão (v1.2.0). As notificações dentro do app continuam ativas!');
+      return;
+    }
+
+    if (!('Notification' in window)) {
+      alert('Seu navegador não suporta notificações do sistema. Você ainda pode ver todas as novidades aqui na Central de Notificações!');
+      return;
+    }
+
+    if (!target) {
+      setNotificationsEnabled(false);
+      try { localStorage.setItem('vitrine_notif_enabled', 'false'); } catch {}
+      return;
+    }
+
+    try {
+      const perm = Notification.permission === 'granted' ? 'granted' : await Notification.requestPermission();
+      if (perm === 'granted') {
+        setNotificationsEnabled(true);
+        setNotifBannerDismissed(true);
+        try {
+          localStorage.setItem('vitrine_notif_enabled', 'true');
+          localStorage.setItem('vitrine_notif_banner_dismissed', '1');
+        } catch {}
+        new Notification('Notificações ativadas!', {
+          body: 'Você será avisado sobre novos produtos, cupons liberados e ofertas da GESTE Loja.',
+          icon: logo
+        });
+      } else {
+        setNotificationsEnabled(false);
+        alert('Permissão de notificações bloqueada no navegador. Para ativar, libere notificações nas configurações do site.');
+      }
+    } catch (err) {
+      console.error(err);
+    }
+  };
+
+  useEffect(() => {
+    window.onGesteNotificationPermissionChanged = (granted) => {
+      const isOn = !!granted;
+      setNotificationsEnabled(isOn);
+      try {
+        localStorage.setItem('vitrine_notif_enabled', isOn ? 'true' : 'false');
+        if (isOn) {
+          localStorage.setItem('vitrine_notif_banner_dismissed', '1');
+          setNotifBannerDismissed(true);
+        }
+      } catch {}
+    };
+    window.onGesteOpenNotifications = () => {
+      handleOpenNotificationsCenter();
+    };
+    return () => {
+      delete window.onGesteNotificationPermissionChanged;
+      delete window.onGesteOpenNotifications;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (customerInfo?.cnpj && window.GesteAndroid?.setWatchedCompanyCnpj) {
+      try { window.GesteAndroid.setWatchedCompanyCnpj(customerInfo.cnpj); } catch {}
+    }
+  }, [customerInfo?.cnpj]);
+
   const [purchaseItem, setPurchaseItem] = useState(null);
   const [purchaseQuantity, setPurchaseQuantity] = useState(1);
 
@@ -259,7 +397,26 @@ function App() {
       setCoupons(snap.docs.map(d => ({ id: d.id, ...d.data() })));
     });
 
-    return () => { unsubItems(); unsubComp(); unsubDeals(); unsubUsers(); unsubReviews(); unsubProductReviews(); unsubCoupons(); };
+    const unsubNotifications = onSnapshot(
+      query(collection(db, 'notifications'), where('companyCnpj', '==', customerInfo.cnpj)),
+      (snap) => {
+        const list = snap.docs
+          .map(d => ({ id: d.id, ...d.data() }))
+          .sort((a, b) => (Number(b.createdAtMs) || 0) - (Number(a.createdAtMs) || 0));
+        setStoreNotifications(list);
+
+        // Dispara notificação real no celular/navegador para novidades chegadas após abrir o app
+        list.forEach(item => {
+          const ts = Number(item.createdAtMs) || 0;
+          if (ts > sessionStartMsRef.current && !pushedNotifIdsRef.current.has(item.id)) {
+            triggerDeviceNotification(item);
+          }
+        });
+      },
+      (err) => console.warn('Aviso ao ouvir notificações:', err?.message || err)
+    );
+
+    return () => { unsubItems(); unsubComp(); unsubDeals(); unsubUsers(); unsubReviews(); unsubProductReviews(); unsubCoupons(); unsubNotifications(); };
   }, [customerInfo]);
 
   useEffect(() => {
@@ -1964,12 +2121,12 @@ function App() {
               <button
                 type="button"
                 className="loja-app-icon-btn"
-                onClick={() => setShowMyProfile(true)}
-                aria-label="Notificações e Compras"
+                onClick={handleOpenNotificationsCenter}
+                aria-label="Notificações"
               >
                 <Bell size={20} />
-                {(hasNfeNotification || unreadDealsCount > 0) && (
-                  <span className="loja-app-badge-dot" />
+                {totalUnreadBellCount > 0 && (
+                  <span className="loja-app-badge-num">{totalUnreadBellCount > 9 ? '9+' : totalUnreadBellCount}</span>
                 )}
               </button>
               <button
@@ -2140,12 +2297,14 @@ function App() {
           {/* Bell Icon */}
           <div 
             style={{ position: 'relative', cursor: 'pointer', display: 'flex', alignItems: 'center' }}
-            onClick={() => setShowMyProfile(true)}
-            title="Notificações"
+            onClick={handleOpenNotificationsCenter}
+            title="Central de Notificações"
           >
             <Bell size={24} color="#333" />
-            {hasNfeNotification && (
-              <span style={{ position: 'absolute', top: '-2px', right: '-2px', width: '12px', height: '12px', background: 'var(--danger)', borderRadius: '50%', border: '2px solid white' }}></span>
+            {totalUnreadBellCount > 0 && (
+              <span style={{ position: 'absolute', top: '-4px', right: '-6px', minWidth: '18px', height: '18px', padding: '0 4px', background: 'var(--danger)', color: '#fff', borderRadius: '999px', border: '2px solid white', fontSize: '0.68rem', fontWeight: 700, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+                {totalUnreadBellCount > 9 ? '9+' : totalUnreadBellCount}
+              </span>
             )}
           </div>
           {isUserMenuOpen && (
@@ -2421,6 +2580,69 @@ function App() {
         </div>
       )}
 
+      {/* Banner discreto convidando o usuário a ativar notificações no celular */}
+      {!notificationsEnabled && !notifBannerDismissed && activeTab !== 'conta' && (
+        <div
+          style={{
+            background: '#fff7ed',
+            border: '1px solid rgba(255, 146, 28, 0.35)',
+            borderRadius: '14px',
+            padding: '0.8rem 1rem',
+            marginTop: '0.75rem',
+            display: 'flex',
+            flexWrap: 'wrap',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: '0.65rem',
+            fontSize: '0.84rem',
+            color: '#9a3412',
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem', flex: '1 1 220px' }}>
+            <Bell size={18} style={{ color: '#FF921C', flexShrink: 0 }} />
+            <span>
+              <strong>Ative as notificações</strong> para receber avisos de novos produtos, cupons e ofertas direto no seu celular!
+            </span>
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+            <button
+              type="button"
+              onClick={() => handleToggleNotifications(true)}
+              style={{
+                background: '#FF921C',
+                color: '#ffffff',
+                border: 'none',
+                borderRadius: '9px',
+                padding: '0.45rem 0.9rem',
+                fontSize: '0.8rem',
+                fontWeight: 700,
+                cursor: 'pointer'
+              }}
+            >
+              Ativar avisos
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setNotifBannerDismissed(true);
+                try { localStorage.setItem('vitrine_notif_banner_dismissed', '1'); } catch {}
+              }}
+              aria-label="Fechar aviso"
+              style={{
+                background: 'transparent',
+                border: 'none',
+                color: '#9a3412',
+                fontSize: '1.1rem',
+                cursor: 'pointer',
+                padding: '0.2rem 0.4rem'
+              }}
+            >
+              ×
+            </button>
+          </div>
+        </div>
+      )}
+
       <main className="main-content" style={{ marginTop: insideApp ? '0.75rem' : '2rem' }}>
         {activeTab === 'conta' && insideApp ? (
           <div className="loja-account-hub">
@@ -2486,6 +2708,25 @@ function App() {
             {/* Opções Adicionais */}
             <div className="loja-hub-section-title">Mais Opções</div>
             <div className="loja-hub-actions-list">
+              <button
+                type="button"
+                className="loja-hub-action-row"
+                onClick={handleOpenNotificationsCenter}
+              >
+                <Bell size={19} style={{ color: '#FF921C' }} />
+                <span>Notificações & Promoções</span>
+                <span style={{
+                  marginLeft: 'auto',
+                  fontSize: '0.72rem',
+                  fontWeight: 700,
+                  padding: '0.18rem 0.55rem',
+                  borderRadius: '999px',
+                  background: notificationsEnabled ? '#dcfce7' : '#f1f5f9',
+                  color: notificationsEnabled ? '#166534' : '#64748b'
+                }}>
+                  {notificationsEnabled ? 'Ativas' : 'Desativadas'}
+                </span>
+              </button>
               <button
                 type="button"
                 className="loja-hub-action-row"
@@ -4638,6 +4879,203 @@ function App() {
             <span>Conta</span>
           </button>
         </nav>
+      )}
+
+      {/* Central de Notificações (Produtos Novos, Cupons, Ofertas e NF-e) */}
+      {showNotificationsModal && (
+        <div
+          className="modal-overlay loja-fullscreen-sheet-overlay"
+          style={{ position: 'fixed', inset: 0, background: 'rgba(15, 23, 42, 0.55)', backdropFilter: 'blur(4px)', display: 'flex', justifyContent: 'center', alignItems: 'center', zIndex: 1300 }}
+          onClick={() => setShowNotificationsModal(false)}
+        >
+          <div
+            className="modal-content glass-panel loja-fullscreen-sheet"
+            style={{ width: '100%', maxWidth: '540px', maxHeight: '88vh', display: 'flex', flexDirection: 'column', background: '#fff', borderRadius: '18px', overflow: 'hidden', padding: 0 }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '1rem 1.25rem', borderBottom: '1px solid #f1f5f9', background: '#ffffff' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
+                <Bell size={20} color="#FF921C" />
+                <div>
+                  <h2 style={{ margin: 0, fontSize: '1.08rem', fontWeight: 800, color: '#0f172a' }}>Notificações</h2>
+                  <span style={{ fontSize: '0.75rem', color: '#64748b' }}>Produtos novos, cupons e ofertas da loja</span>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowNotificationsModal(false)}
+                style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: '10px', width: '34px', height: '34px', fontSize: '1.25rem', cursor: 'pointer', color: '#475569', display: 'flex', alignItems: 'center', justifyContent: 'center' }}
+              >
+                ×
+              </button>
+            </div>
+
+            <div style={{ padding: '1rem 1.25rem', overflowY: 'auto', flex: 1, display: 'flex', flexDirection: 'column', gap: '0.9rem', background: '#f8fafc' }}>
+              {/* Controle de Notificações no Celular */}
+              <div style={{ background: '#ffffff', border: '1px solid #e2e8f0', borderRadius: '14px', padding: '0.95rem 1rem', display: 'flex', flexDirection: 'column', gap: '0.7rem' }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.75rem' }}>
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ fontWeight: 700, fontSize: '0.9rem', color: '#0f172a' }}>
+                      Avisos no seu celular
+                    </div>
+                    <div style={{ fontSize: '0.76rem', color: '#64748b', marginTop: '2px', lineHeight: 1.35 }}>
+                      Receba alertas na barra de notificações quando sair produto novo, cupom ou promoção — mesmo com o app fechado.
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handleToggleNotifications(!notificationsEnabled)}
+                    style={{
+                      flexShrink: 0,
+                      border: 'none',
+                      borderRadius: '999px',
+                      padding: '0.45rem 0.9rem',
+                      fontSize: '0.78rem',
+                      fontWeight: 700,
+                      cursor: 'pointer',
+                      background: notificationsEnabled ? '#dcfce7' : '#FF921C',
+                      color: notificationsEnabled ? '#166534' : '#ffffff'
+                    }}
+                  >
+                    {notificationsEnabled ? 'Ativadas' : 'Ativar'}
+                  </button>
+                </div>
+
+                {notificationsEnabled && (
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', paddingTop: '0.55rem', borderTop: '1px solid #f1f5f9', gap: '0.5rem' }}>
+                    <span style={{ fontSize: '0.74rem', color: '#166534', fontWeight: 600 }}>
+                      Você já está inscrito nos avisos da loja.
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const testId = `test-${Date.now()}`;
+                        if (window.GesteAndroid?.showNotification) {
+                          window.GesteAndroid.showNotification(testId, 'GESTE Loja · Teste OK!', 'Suas notificações de novidades, cupons e ofertas estão funcionando no celular!', 'test');
+                        } else if ('Notification' in window && Notification.permission === 'granted') {
+                          new Notification('GESTE Loja · Teste OK!', { body: 'Suas notificações estão funcionando!', icon: logo });
+                        }
+                      }}
+                      style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: '8px', padding: '0.3rem 0.65rem', fontSize: '0.73rem', fontWeight: 600, color: '#334155', cursor: 'pointer' }}
+                    >
+                      Testar aviso
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {/* Aviso de NF-e disponível */}
+              {hasNfeNotification && (
+                <div style={{ background: '#ecfdf5', border: '1px solid #a7f3d0', borderRadius: '14px', padding: '0.9rem 1rem', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.75rem' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem' }}>
+                    <FileText size={19} color="#059669" style={{ flexShrink: 0 }} />
+                    <div>
+                      <div style={{ fontWeight: 700, fontSize: '0.86rem', color: '#065f46' }}>Nota Fiscal disponível</div>
+                      <div style={{ fontSize: '0.76rem', color: '#047857' }}>Você tem uma NF-e emitida em suas compras.</div>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => { setShowNotificationsModal(false); setShowMyProfile(true); }}
+                    style={{ background: '#059669', color: '#fff', border: 'none', borderRadius: '8px', padding: '0.4rem 0.75rem', fontSize: '0.76rem', fontWeight: 700, cursor: 'pointer', flexShrink: 0 }}
+                  >
+                    Ver
+                  </button>
+                </div>
+              )}
+
+              {/* Lista de notificações da loja */}
+              {storeNotifications.length === 0 ? (
+                <div style={{ background: '#ffffff', border: '1px solid #e2e8f0', borderRadius: '14px', padding: '2rem 1rem', textAlign: 'center', color: '#64748b' }}>
+                  <Bell size={28} style={{ color: '#cbd5e1', marginBottom: '0.5rem' }} />
+                  <div style={{ fontWeight: 700, fontSize: '0.92rem', color: '#334155' }}>Nenhuma novidade ainda</div>
+                  <div style={{ fontSize: '0.8rem', marginTop: '0.25rem' }}>
+                    Assim que a loja lançar novos produtos, cupons ou ofertas relâmpago, eles aparecerão aqui e no seu celular.
+                  </div>
+                </div>
+              ) : (
+                storeNotifications.map((notif) => {
+                  const badgeCfg = notif.type === 'coupon'
+                    ? { label: 'Cupom Liberado', bg: '#f0fdf4', color: '#15803d', Icon: Ticket }
+                    : notif.type === 'offer'
+                      ? { label: 'Oferta Relâmpago', bg: '#fef2f2', color: '#dc2626', Icon: Tag }
+                      : { label: 'Novo Produto', bg: '#fff7ed', color: '#c2410c', Icon: Package };
+                  const TypeIcon = badgeCfg.Icon;
+                  const formattedDate = notif.createdAt
+                    ? new Date(notif.createdAt).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
+                    : '';
+
+                  return (
+                    <div
+                      key={notif.id}
+                      style={{ background: '#ffffff', border: '1px solid #e2e8f0', borderRadius: '14px', padding: '0.95rem 1rem', display: 'flex', flexDirection: 'column', gap: '0.55rem' }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem', background: badgeCfg.bg, color: badgeCfg.color, padding: '0.2rem 0.55rem', borderRadius: '999px', fontSize: '0.7rem', fontWeight: 700 }}>
+                          <TypeIcon size={13} /> {badgeCfg.label}
+                        </span>
+                        <span style={{ fontSize: '0.72rem', color: '#94a3b8' }}>{formattedDate}</span>
+                      </div>
+
+                      <div style={{ fontWeight: 700, fontSize: '0.92rem', color: '#0f172a' }}>{notif.title}</div>
+                      <div style={{ fontSize: '0.82rem', color: '#475569', lineHeight: 1.45 }}>{notif.body}</div>
+
+                      <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: '0.2rem' }}>
+                        {notif.type === 'coupon' ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (notif.couponCode) {
+                                try { navigator.clipboard?.writeText(notif.couponCode); } catch {}
+                              }
+                              setShowNotificationsModal(false);
+                              setActiveTab('cupons');
+                            }}
+                            style={{ background: '#fff7ed', color: '#c2410c', border: '1px solid rgba(255, 146, 28, 0.35)', borderRadius: '8px', padding: '0.38rem 0.75rem', fontSize: '0.78rem', fontWeight: 700, cursor: 'pointer' }}
+                          >
+                            Ver Cupom {notif.couponCode || ''}
+                          </button>
+                        ) : notif.type === 'offer' ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setShowNotificationsModal(false);
+                              const found = notif.productId ? catalog.find(p => p.id === notif.productId) : null;
+                              if (found) {
+                                handleViewProduct(found);
+                              } else {
+                                setActiveTab('ofertas');
+                              }
+                            }}
+                            style={{ background: '#fef2f2', color: '#dc2626', border: '1px solid #fecaca', borderRadius: '8px', padding: '0.38rem 0.75rem', fontSize: '0.78rem', fontWeight: 700, cursor: 'pointer' }}
+                          >
+                            Ver Oferta
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setShowNotificationsModal(false);
+                              const found = notif.productId ? catalog.find(p => p.id === notif.productId) : null;
+                              if (found) {
+                                handleViewProduct(found);
+                              } else {
+                                setActiveTab('produtos');
+                              }
+                            }}
+                            style={{ background: '#fff7ed', color: '#c2410c', border: '1px solid rgba(255, 146, 28, 0.35)', borderRadius: '8px', padding: '0.38rem 0.75rem', fontSize: '0.78rem', fontWeight: 700, cursor: 'pointer' }}
+                          >
+                            Conferir Produto
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </div>
+        </div>
       )}
 
     </div>
