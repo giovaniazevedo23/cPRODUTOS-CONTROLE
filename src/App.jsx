@@ -1493,7 +1493,7 @@ function App() {
               quantity: item.cartQuantity,
               date: new Date().toISOString(),
               user: 'Sistema (Venda Online)',
-              reason: `Venda Online InfinitePay (Cliente: ${activeCust.name || 'Cliente'})`,
+              reason: `Venda Online (Cliente: ${activeCust.name || 'Cliente'})`,
               companyCnpj: activeCust.cnpj || '00.000.000/0001-00'
             };
             await setDoc(doc(db, 'movements', mov.id), mov);
@@ -1535,7 +1535,7 @@ function App() {
                 <div style="margin-top: 20px; text-align: right; font-size: 18px;">
                   <strong>Total: <span style="color: #f97316;">R$ ${total.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 }).replace('.', ',')}</span></strong>
                 </div>
-                ${override?.receiptUrl ? `<div style="margin-top: 16px; text-align: center;"><a href="${override.receiptUrl}" style="display:inline-block;padding:10px 18px;background:#f97316;color:#fff;text-decoration:none;border-radius:8px;font-weight:700;">Ver Comprovante InfinitePay</a></div>` : ''}
+                ${override?.receiptUrl ? `<div style="margin-top: 16px; text-align: center;"><a href="${override.receiptUrl}" style="display:inline-block;padding:10px 18px;background:#f97316;color:#fff;text-decoration:none;border-radius:8px;font-weight:700;">Ver Comprovante de Pagamento</a></div>` : ''}
                 <div style="margin-top: 30px; font-size: 12px; color: #6b7280; text-align: center;">
                   <p>ID do Pedido: ${deal.id}</p>
                   <p>Data: ${new Date().toLocaleDateString('pt-BR')} às ${new Date().toLocaleTimeString('pt-BR')}</p>
@@ -1623,12 +1623,12 @@ function App() {
       try { data = JSON.parse(rawText); } catch {}
 
       if (!response.ok || !data.checkoutUrl) {
-        alert(data.error || `Não foi possível iniciar o pagamento InfinitePay (HTTP ${response.status}).`);
+        alert(data.error || 'Não foi possível iniciar o pagamento agora. Tente novamente em instantes.');
         setInfinitePayLoading(false);
         return;
       }
 
-      // Salva rascunho seguro no navegador antes de abrir o checkout oficial da InfinitePay
+      // Salva rascunho seguro no navegador antes de abrir a página segura de pagamento
       const pendingPayload = {
         orderNsu: data.orderNsu || orderNsu,
         slug: data.slug || '',
@@ -1649,14 +1649,14 @@ function App() {
         orderNsu: pendingPayload.orderNsu,
         slug: pendingPayload.slug,
         checkoutUrl: data.checkoutUrl,
-        message: 'Redirecionando para o ambiente seguro da InfinitePay (PIX e Cartão em até 12x)...'
+        message: 'Redirecionando para o ambiente seguro de pagamento (PIX e Cartão em até 12x)...'
       });
 
       // Redireciona diretamente na mesma tela (funciona perfeitamente no APK Android e em todos os navegadores!)
       window.location.href = data.checkoutUrl;
     } catch (err) {
-      console.error('Erro InfinitePay checkout:', err);
-      alert('Não foi possível conectar com a InfinitePay. Verifique sua internet e tente novamente.');
+      console.error('Erro checkout pagamento:', err);
+      alert('Não foi possível conectar ao serviço de pagamento. Verifique sua internet e tente novamente.');
     } finally {
       setInfinitePayLoading(false);
     }
@@ -1666,7 +1666,7 @@ function App() {
     setInfinitePayStatusModal({
       state: 'checking',
       orderNsu,
-      message: 'Confirmando seu pagamento na InfinitePay...'
+      message: 'Confirmando seu pagamento...'
     });
 
     try {
@@ -1683,10 +1683,10 @@ function App() {
         const savedOrder = savedRaw ? JSON.parse(savedRaw) : null;
         const finalMethodRaw = (data.captureMethod || captureMethod || '').toLowerCase();
         const methodLabel = finalMethodRaw.includes('pix')
-          ? 'PIX (InfinitePay)'
+          ? 'PIX'
           : finalMethodRaw.includes('credit') || finalMethodRaw.includes('card')
-            ? 'Cartão de Crédito (InfinitePay)'
-            : `${savedOrder?.checkoutMethod || 'Pagamento'} (InfinitePay)`;
+            ? 'Cartão de Crédito'
+            : (savedOrder?.checkoutMethod || 'Pagamento Online');
 
         const finalReceipt = data.receiptUrl || receiptUrl || '';
 
@@ -1696,7 +1696,7 @@ function App() {
             coupon: savedOrder.appliedCoupon || null,
             customer: savedOrder.customerInfo || customerInfo,
             paymentMethod: methodLabel,
-            provider: 'InfinitePay',
+            provider: 'Online',
             orderNsu,
             transactionNsu: data.transactionNsu || transactionNsu || '',
             receiptUrl: finalReceipt,
@@ -1716,7 +1716,7 @@ function App() {
           state: 'paid',
           orderNsu,
           receiptUrl: finalReceipt,
-          message: 'Pagamento confirmado pela InfinitePay! Seu pedido já foi registrado com sucesso.'
+          message: 'Pagamento confirmado! Seu pedido já foi registrado com sucesso.'
         });
       } else {
         setInfinitePayStatusModal({
@@ -3581,14 +3581,14 @@ function App() {
                       )}
                     </div>
 
-                    {/* Forma de Pagamento (InfinitePay Checkout Integrado) */}
+                    {/* Forma de Pagamento */}
                     <div className="loja-cart-section-card">
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '0.65rem', gap: '0.5rem' }}>
                         <div style={{ fontWeight: 700, fontSize: '0.86rem', color: '#0f172a', display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
-                          <CreditCard size={16} color="#FF921C" /> Pagamento Seguro InfinitePay
+                          <CreditCard size={16} color="#FF921C" /> Forma de Pagamento
                         </div>
                         <span style={{ fontSize: '0.68rem', fontWeight: 700, background: '#ecfdf5', color: '#047857', padding: '0.18rem 0.5rem', borderRadius: '999px' }}>
-                          Checkout Oficial
+                          Ambiente Protegido
                         </span>
                       </div>
                       <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.6rem' }}>
@@ -3626,7 +3626,7 @@ function App() {
                         </button>
                       </div>
                       <div style={{ fontSize: '0.74rem', color: '#64748b', marginTop: '0.6rem', lineHeight: 1.4 }}>
-                        Você será direcionado ao checkout seguro da <strong>InfinitePay</strong> para escolher PIX ou Cartão com proteção total.
+                        Pagamento 100% criptografado com opção de PIX ou Cartão em até 12x.
                       </div>
                     </div>
 
@@ -3669,7 +3669,7 @@ function App() {
                     disabled={cart.length === 0 || infinitePayLoading || isPixLoading || isCardLoading}
                     style={{ padding: '0.85rem 1.35rem', borderRadius: '12px', fontSize: '0.94rem', fontWeight: 700, display: 'inline-flex', alignItems: 'center', gap: '0.5rem' }}
                   >
-                    {infinitePayLoading ? 'Abrindo InfinitePay...' : 'Pagar com InfinitePay'}
+                    {infinitePayLoading ? 'Preparando pagamento...' : 'Finalizar Pedido'}
                   </button>
                 </div>
               )}
@@ -5360,7 +5360,7 @@ function App() {
                   ? 'Pagamento Aprovado!'
                   : infinitePayStatusModal.state === 'checking'
                     ? 'Verificando Pagamento...'
-                    : 'Checkout InfinitePay'}
+                    : 'Finalizar Pagamento'}
               </h2>
               <p style={{ margin: '0.45rem 0 0', fontSize: '0.86rem', color: '#475569', lineHeight: 1.5 }}>
                 {infinitePayStatusModal.message}
@@ -5376,7 +5376,7 @@ function App() {
                   className="btn-secondary"
                   style={{ width: '100%', justifyContent: 'center', textDecoration: 'none', padding: '0.75rem', borderRadius: '11px', fontWeight: 700 }}
                 >
-                  Ver Comprovante InfinitePay
+                  Ver Comprovante
                 </a>
               )}
 
@@ -5400,7 +5400,7 @@ function App() {
                   className="btn-primary"
                   style={{ width: '100%', justifyContent: 'center', textDecoration: 'none', padding: '0.8rem', borderRadius: '11px', fontWeight: 700 }}
                 >
-                  Abrir Pagamento InfinitePay
+                  Ir para Pagamento
                 </a>
               )}
 

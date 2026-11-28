@@ -13,17 +13,21 @@ const app = express();
 const PORT = process.env.PORT || 3000;
 
 // Segredos carregados das variáveis de ambiente do Render (NUNCA expostos no front-end!)
-const MP_ACCESS_TOKEN = process.env.MP_ACCESS_TOKEN || '';
+const RAW_MP_TOKEN = (process.env.MP_ACCESS_TOKEN || '').trim();
+const MP_ACCESS_TOKEN = RAW_MP_TOKEN.startsWith('inchk_') ? '' : RAW_MP_TOKEN;
 const MP_WEBHOOK_SECRET = process.env.MP_WEBHOOK_SECRET || '';
-const INFINITEPAY_API_KEY = (process.env.INFINITEPAY_API_KEY || '').trim();
-const INFINITEPAY_HANDLE = (process.env.INFINITEPAY_HANDLE || '').trim().replace(/^[$@]/, '');
+// Aceita INFINITEPAY_API_KEY (ou fallback caso inchk_ tenha sido salva em MP_ACCESS_TOKEN) e tolera typo NFINITEPAY_HANDLE
+const INFINITEPAY_API_KEY = (process.env.INFINITEPAY_API_KEY || (RAW_MP_TOKEN.startsWith('inchk_') ? RAW_MP_TOKEN : '')).trim();
+const INFINITEPAY_HANDLE = (process.env.INFINITEPAY_HANDLE || process.env.NFINITEPAY_HANDLE || '').trim().replace(/^[$@]/, '');
 const DATA_ENCRYPTION_SECRET = process.env.DATA_ENCRYPTION_KEY || INFINITEPAY_API_KEY || MP_ACCESS_TOKEN || 'geste-dev-fallback-key-change-in-render';
 
-// Cache em memória dos pagamentos confirmados via Webhook da InfinitePay (últimas 24h)
+// Cache em memória dos pagamentos confirmados via Webhook (últimas 24h)
 const confirmedInfinitePayOrders = new Map();
 
 if (!INFINITEPAY_API_KEY && !INFINITEPAY_HANDLE) {
-  console.warn('[SECURITY] Defina INFINITEPAY_API_KEY e INFINITEPAY_HANDLE nas variáveis de ambiente do Render para processar pagamentos InfinitePay.');
+  console.warn('[SECURITY] Defina INFINITEPAY_API_KEY e INFINITEPAY_HANDLE nas variáveis de ambiente do Render para processar pagamentos.');
+} else {
+  console.log(`[PAYMENTS] Gateway pronto (apiKey=${!!INFINITEPAY_API_KEY}, handle=${!!INFINITEPAY_HANDLE})`);
 }
 if (!process.env.DATA_ENCRYPTION_KEY) {
   console.warn('[SECURITY] Defina DATA_ENCRYPTION_KEY nas variáveis de ambiente do Render para criptografia AES-256-GCM de produção.');
@@ -204,7 +208,7 @@ app.post('/api/infinitepay/create-link', async (req, res) => {
   try {
     if (!INFINITEPAY_API_KEY && !INFINITEPAY_HANDLE) {
       return res.status(503).json({
-        error: 'InfinitePay ainda não configurada no servidor. Adicione INFINITEPAY_API_KEY e INFINITEPAY_HANDLE nas variáveis de ambiente do serviço GESTE no Render.'
+        error: 'Pagamento temporariamente indisponível. Tente novamente em instantes.'
       });
     }
 
@@ -310,12 +314,13 @@ app.post('/api/infinitepay/create-link', async (req, res) => {
     }
 
     const detail = lastErrorData?.message || lastErrorData?.error || JSON.stringify(lastErrorData || {});
+    console.error('[PAYMENTS] Erro ao gerar link de pagamento:', lastStatus, detail);
     return res.status(lastStatus >= 400 && lastStatus < 600 ? lastStatus : 502).json({
-      error: `Não foi possível gerar o link de pagamento na InfinitePay (${detail}). Verifique INFINITEPAY_API_KEY e INFINITEPAY_HANDLE no Render.`
+      error: 'Não foi possível iniciar o pagamento agora. Tente novamente em alguns instantes.'
     });
   } catch (err) {
     console.error('Erro /api/infinitepay/create-link:', err);
-    return res.status(500).json({ error: 'Erro interno ao criar link InfinitePay.' });
+    return res.status(500).json({ error: 'Erro interno ao iniciar pagamento.' });
   }
 });
 
