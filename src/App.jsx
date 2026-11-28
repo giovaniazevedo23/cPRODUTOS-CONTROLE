@@ -40,6 +40,31 @@ const stripUndefined = (obj) => {
   return out;
 };
 
+// Mantém apenas campos leves e seguros para sincronização em nuvem (Firestore) entre celulares
+const sanitizeItemForCloud = (item) => {
+  if (!item || typeof item !== 'object') return null;
+  const rawImg = (Array.isArray(item.imageUrls) && item.imageUrls[0]) || item.imageUrl || '';
+  const safeImg = typeof rawImg === 'string' && rawImg.length <= 150000 ? rawImg : '';
+  return stripUndefined({
+    id: item.id || item.sku || '',
+    sku: item.sku || '',
+    name: item.name || 'Produto',
+    price: Number(item.price || 0),
+    originalPrice: item.originalPrice !== undefined && item.originalPrice !== null ? Number(item.originalPrice) : undefined,
+    isOffer: !!item.isOffer,
+    quantity: Number(item.quantity || 0),
+    category: item.category || '',
+    companyCnpj: item.companyCnpj || '',
+    imageUrl: safeImg,
+    imageUrls: safeImg ? [safeImg] : [],
+    cartQuantity: item.cartQuantity !== undefined ? Number(item.cartQuantity) : undefined,
+    salesperson: item.salesperson || undefined,
+    freeShipping: item.freeShipping !== undefined ? !!item.freeShipping : undefined,
+    deliveryDays: item.deliveryDays !== undefined ? Number(item.deliveryDays) : undefined,
+    sold: item.sold !== undefined ? Number(item.sold) : undefined,
+  });
+};
+
 const formatCardNumber = (value) => {
   const v = value.replace(/\D/g, '').substring(0, 16);
   const parts = [];
@@ -118,6 +143,10 @@ function App() {
   const sessionStartMsRef = useRef(Date.now());
   const pushedNotifIdsRef = useRef(new Set());
   const sessionCpfRef = useRef('');
+  const cloudSyncReadyRef = useRef(false);
+  const applyingFromCloudRef = useRef(false);
+  const lastSyncedUidRef = useRef('');
+  const lastCloudDigestRef = useRef('');
 
   useEffect(() => {
     if (otpCooldown <= 0) return;
@@ -478,6 +507,198 @@ function App() {
 
     return () => { unsubItems(); unsubComp(); unsubDeals(); unsubUsers(); unsubReviews(); unsubProductReviews(); unsubCoupons(); unsubNotifications(); };
   }, [customerInfo]);
+
+  const clearLocalAccountCaches = () => {
+    cloudSyncReadyRef.current = false;
+    lastSyncedUidRef.current = '';
+    lastCloudDigestRef.current = '';
+    sessionCpfRef.current = '';
+    setCart([]);
+    setFavorites([]);
+    setViewedProductsHistory([]);
+    setSearchHistory([]);
+    setSavedCards([]);
+    setAppliedCoupon(null);
+    setCouponInput('');
+    setIsCartOpen(false);
+    setIsUserMenuOpen(false);
+    setShowMyProfile(false);
+    setShowMeusPedidosModal(false);
+    setShowViewedHistoryModal(false);
+    setShowProfileModal(false);
+    setShowNotificationsModal(false);
+    try {
+      [
+        'vitrine_customer',
+        'vitrine_cart',
+        'vitrine_favorites',
+        'vitrine_viewed_history',
+        'vitrine_search_history',
+        'vitrine_saved_cards',
+        'geste_pending_infinitepay_order',
+      ].forEach(k => localStorage.removeItem(k));
+    } catch {}
+  };
+
+  const handleCustomerLogout = async () => {
+    try { await signOut(auth); } catch {}
+    clearLocalAccountCaches();
+    setCustomerInfo(null);
+  };
+
+  // Sincronização em tempo real na nuvem (clientes/{uid}): Carrinho, Favoritos, Histórico, Buscas e Perfil
+  // Se o cliente entrar com a mesma conta em outro celular, tudo aparece igualzinho em tempo real!
+  useEffect(() => {
+    const uid = customerInfo?.uid || auth.currentUser?.uid || '';
+    if (!uid) {
+      cloudSyncReadyRef.current = false;
+      lastSyncedUidRef.current = '';
+      return;
+    }
+
+    cloudSyncReadyRef.current = false;
+    const clientDocRef = doc(db, 'clientes', uid);
+
+    const unsubClientSync = onSnapshot(
+      clientDocRef,
+      (snap) => {
+        if (snap.exists()) {
+          const data = snap.data() || {};
+          const cloudCart = Array.isArray(data.cart) ? data.cart : null;
+          const cloudFavs = Array.isArray(data.favorites) ? data.favorites : null;
+          const cloudViewed = Array.isArray(data.viewedProductsHistory) ? data.viewedProductsHistory : null;
+          const cloudSearch = Array.isArray(data.searchHistory) ? data.searchHistory : null;
+
+          const digest = JSON.stringify({
+            cart: cloudCart,
+            favorites: cloudFavs,
+            viewed: cloudViewed,
+            search: cloudSearch,
+          });
+
+          if (digest !== lastCloudDigestRef.current || lastSyncedUidRef.current !== uid) {
+            applyingFromCloudRef.current = true;
+            lastCloudDigestRef.current = digest;
+
+            if (cloudCart !== null) {
+              setCart(cloudCart);
+              try { localStorage.setItem('vitrine_cart', JSON.stringify(cloudCart)); } catch {}
+            } else if (lastSyncedUidRef.current !== uid) {
+              setCart([]);
+              try { localStorage.setItem('vitrine_cart', '[]'); } catch {}
+            }
+
+            if (cloudFavs !== null) {
+              setFavorites(cloudFavs);
+              try { localStorage.setItem('vitrine_favorites', JSON.stringify(cloudFavs)); } catch {}
+            } else if (lastSyncedUidRef.current !== uid) {
+              setFavorites([]);
+              try { localStorage.setItem('vitrine_favorites', '[]'); } catch {}
+            }
+
+            if (cloudViewed !== null) {
+              setViewedProductsHistory(cloudViewed);
+              try { localStorage.setItem('vitrine_viewed_history', JSON.stringify(cloudViewed)); } catch {}
+            } else if (lastSyncedUidRef.current !== uid) {
+              setViewedProductsHistory([]);
+              try { localStorage.setItem('vitrine_viewed_history', '[]'); } catch {}
+            }
+
+            if (cloudSearch !== null) {
+              setSearchHistory(cloudSearch);
+              try { localStorage.setItem('vitrine_search_history', JSON.stringify(cloudSearch)); } catch {}
+            } else if (lastSyncedUidRef.current !== uid) {
+              setSearchHistory([]);
+              try { localStorage.setItem('vitrine_search_history', '[]'); } catch {}
+            }
+
+            // Mantém também dados de perfil/endereço sincronizados entre aparelhos
+            setCustomerInfo(prev => {
+              if (!prev) return prev;
+              const next = {
+                ...prev,
+                name: data.name || prev.name,
+                phone: data.phone !== undefined ? data.phone : prev.phone,
+                birthday: data.birthday !== undefined ? data.birthday : prev.birthday,
+                address: data.address !== undefined ? data.address : prev.address,
+                neighborhood: data.neighborhood !== undefined ? data.neighborhood : prev.neighborhood,
+                zip: data.zip !== undefined ? data.zip : prev.zip,
+                city: data.city !== undefined ? data.city : prev.city,
+                state: data.state !== undefined ? data.state : prev.state,
+                cpfMasked: data.cpfMasked || prev.cpfMasked,
+                cpfEncrypted: data.cpfEncrypted || prev.cpfEncrypted,
+                cpfHash: data.cpfHash || prev.cpfHash,
+                cpf: data.cpfMasked || data.cpf || prev.cpf,
+                profileImage: data.profileImage !== undefined ? data.profileImage : prev.profileImage,
+              };
+              const changed =
+                next.name !== prev.name ||
+                next.phone !== prev.phone ||
+                next.address !== prev.address ||
+                next.zip !== prev.zip ||
+                next.city !== prev.city ||
+                next.state !== prev.state ||
+                next.cpfMasked !== prev.cpfMasked ||
+                next.profileImage !== prev.profileImage;
+              return changed ? next : prev;
+            });
+
+            setTimeout(() => {
+              applyingFromCloudRef.current = false;
+            }, 0);
+          }
+        }
+        lastSyncedUidRef.current = uid;
+        cloudSyncReadyRef.current = true;
+      },
+      (err) => {
+        console.warn('Aviso sincronização em nuvem do cliente:', err?.message || err);
+        lastSyncedUidRef.current = uid;
+        cloudSyncReadyRef.current = true;
+      }
+    );
+
+    return () => unsubClientSync();
+  }, [customerInfo?.uid]);
+
+  // Envia alterações locais de Carrinho, Favoritos, Histórico e Buscas para o Firebase (clientes/{uid})
+  useEffect(() => {
+    const uid = customerInfo?.uid || auth.currentUser?.uid || '';
+    if (!uid || !cloudSyncReadyRef.current || applyingFromCloudRef.current || lastSyncedUidRef.current !== uid) {
+      return;
+    }
+
+    const cleanCart = (cart || []).map(sanitizeItemForCloud).filter(Boolean).slice(0, 40);
+    const cleanFavs = (favorites || []).map(sanitizeItemForCloud).filter(Boolean).slice(0, 40);
+    const cleanViewed = (viewedProductsHistory || []).map(sanitizeItemForCloud).filter(Boolean).slice(0, 10);
+    const cleanSearch = (searchHistory || []).filter(s => typeof s === 'string').slice(0, 10);
+
+    const nextDigest = JSON.stringify({
+      cart: cleanCart,
+      favorites: cleanFavs,
+      viewed: cleanViewed,
+      search: cleanSearch,
+    });
+    if (nextDigest === lastCloudDigestRef.current) return;
+
+    const timer = setTimeout(() => {
+      if (applyingFromCloudRef.current || lastSyncedUidRef.current !== uid) return;
+      lastCloudDigestRef.current = nextDigest;
+      setDoc(
+        doc(db, 'clientes', uid),
+        {
+          cart: cleanCart,
+          favorites: cleanFavs,
+          viewedProductsHistory: cleanViewed,
+          searchHistory: cleanSearch,
+          syncUpdatedAt: new Date().toISOString(),
+        },
+        { merge: true }
+      ).catch((err) => console.warn('Falha ao salvar sincronização na nuvem:', err?.message || err));
+    }, 350);
+
+    return () => clearTimeout(timer);
+  }, [cart, favorites, viewedProductsHistory, searchHistory, customerInfo?.uid]);
 
   useEffect(() => {
     if (customerInfo && (customerInfo.uid || customerInfo.email || customerInfo.cpf)) {
@@ -1130,9 +1351,7 @@ function App() {
           await signOut(auth);
         }
       }
-      localStorage.removeItem('vitrine_customer');
-      localStorage.removeItem('vitrine_cart');
-      setShowProfileModal(false);
+      clearLocalAccountCaches();
       setCustomerInfo(null);
       alert('Seus dados pessoais e conta foram removidos conforme a LGPD.');
     } catch (err) {
@@ -2745,11 +2964,7 @@ function App() {
                 )}
                 <div style={{ height: '1px', background: '#eee', margin: '0.25rem 0' }} />
                 <button 
-                  onClick={() => {
-                    signOut(auth).catch(() => {});
-                    localStorage.removeItem('vitrine_customer');
-                    setCustomerInfo(null);
-                  }}
+                  onClick={handleCustomerLogout}
                   style={{
                     width: '100%', textAlign: 'left', background: 'transparent', border: 'none',
                     padding: '0.75rem 1rem', fontSize: '0.9rem', color: 'var(--danger)', cursor: 'pointer',
@@ -3038,10 +3253,7 @@ function App() {
               <button
                 type="button"
                 className="loja-hub-action-row danger"
-                onClick={() => {
-                  localStorage.removeItem('vitrine_customer');
-                  setCustomerInfo(null);
-                }}
+                onClick={handleCustomerLogout}
               >
                 <LogOut size={19} />
                 <span>Sair da Conta</span>
