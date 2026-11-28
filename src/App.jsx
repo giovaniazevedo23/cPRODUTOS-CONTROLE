@@ -88,6 +88,8 @@ function App() {
   const [pendingCheckoutMode, setPendingCheckoutMode] = useState(null);
   const [checkoutForm, setCheckoutForm] = useState({ cpf: '', zip: '', address: '', neighborhood: '', city: '', state: '' });
   const [isSavingCheckoutData, setIsSavingCheckoutData] = useState(false);
+  const [infinitePayLoading, setInfinitePayLoading] = useState(false);
+  const [infinitePayStatusModal, setInfinitePayStatusModal] = useState(null); // { state: 'checking' | 'paid' | 'pending' | 'error', orderNsu, message, receiptUrl, checkoutUrl }
   // Verificação obrigatória por Código de 6 dígitos (OTP) no ato do cadastro
   const [otpChallenge, setOtpChallenge] = useState(null); // { email, code, expiresAt, attempts, pendingData }
   const [otpInput, setOtpInput] = useState('');
@@ -1171,19 +1173,7 @@ function App() {
   };
 
   const proceedPaymentAfterGate = (mode, customerOverride = null, rawCpfOverride = '') => {
-    if (mode === 'CARD') {
-      if (savedCards.length === 0) {
-        if (window.confirm('Você não tem cartões salvos. Deseja ir para Pagamentos para adicionar um?')) {
-          setIsCartOpen(false);
-          setShowPaymentModal(true);
-        }
-      } else {
-        setSelectedCard(savedCards[0]);
-        setShowCardCheckout(true);
-      }
-    } else {
-      handleCheckout(customerOverride, rawCpfOverride);
-    }
+    handleInfinitePayCheckout(customerOverride);
   };
 
   // Gate progressivo do Checkout: verifica e-mail + exige CPF criptografado e endereço na 1ª compra
@@ -1425,72 +1415,72 @@ function App() {
     localStorage.setItem('vitrine_saved_cards', JSON.stringify(updatedCards));
   };
 
-  const finalizeCheckout = async () => {
-    if (cart.length === 0) return;
-    
-    const subtotal = cart.reduce((a,c) => a + (c.price * c.cartQuantity), 0);
-    const maxPriceItem = cart.reduce((max, c) => c.price > max ? c.price : max, 0);
-      const couponDiscountAmt = appliedCoupon ? (maxPriceItem * appliedCoupon.discount / 100) : 0;
-    const pixDiscountAmt = 0;
-    const total = subtotal - couponDiscountAmt - pixDiscountAmt;
-    
-    const deal = {
+  const finalizeCheckout = async (override = null) => {
+    const activeCart = override?.cartItems || cart;
+    const activeCust = override?.customer || customerInfo;
+    const activeCoup = override !== null ? override.coupon : appliedCoupon;
+    const activeMethod = override?.paymentMethod || checkoutMethod || 'InfinitePay';
+    if (!activeCart || activeCart.length === 0 || !activeCust) return false;
+
+    const subtotal = activeCart.reduce((a, c) => a + (c.price * c.cartQuantity), 0);
+    const maxPriceItem = activeCart.reduce((max, c) => c.price > max ? c.price : max, 0);
+    const couponDiscountAmt = activeCoup ? (maxPriceItem * activeCoup.discount / 100) : 0;
+    const total = Math.max(0.01, subtotal - couponDiscountAmt);
+
+    const deal = stripUndefined({
       id: Date.now().toString(),
-      client: customerInfo.name,
-      phone: customerInfo.phone,
-      salesperson: cart[0].salesperson || "Vitrine Web",
-      title: `Pedido pelo Site (${checkoutMethod})`,
+      client: activeCust.name || 'Cliente',
+      phone: activeCust.phone || '',
+      salesperson: activeCart[0].salesperson || 'Vitrine Web',
+      title: `Pedido pelo Site (${activeMethod})`,
       value: total,
-      products: cart.map(c => ({ sku: c.sku, name: c.name, quantity: c.cartQuantity, price: c.price })),
+      products: activeCart.map(c => ({ sku: c.sku, name: c.name, quantity: c.cartQuantity, price: c.price })),
       status: 'Ganho',
       date: new Date().toISOString(),
-      companyCnpj: customerInfo.cnpj,
-      customerUid: customerInfo.uid || auth.currentUser?.uid || '',
-      customerEmail: customerInfo.email || '',
-      customerCpf: customerInfo.cpfMasked || maskCpfLocal(customerInfo.cpf) || '',
-      cpfEncrypted: customerInfo.cpfEncrypted || '',
-      address: [customerInfo.address, customerInfo.neighborhood, customerInfo.city, customerInfo.state, customerInfo.zip].filter(Boolean).join(', '),
-      source: 'vitrine', viewedByAdmin: false,
+      companyCnpj: activeCust.cnpj || '',
+      customerUid: activeCust.uid || auth.currentUser?.uid || '',
+      customerEmail: activeCust.email || '',
+      customerCpf: activeCust.cpfMasked || maskCpfLocal(activeCust.cpf) || '',
+      cpfEncrypted: activeCust.cpfEncrypted || '',
+      address: [activeCust.address, activeCust.neighborhood, activeCust.city, activeCust.state, activeCust.zip].filter(Boolean).join(', '),
+      source: 'vitrine',
+      viewedByAdmin: false,
       messages: [],
       shippingStatus: 'Recebido',
-      paymentMethod: checkoutMethod
-    };
+      paymentMethod: activeMethod,
+      paymentProvider: override?.provider || 'InfinitePay',
+      orderNsu: override?.orderNsu || '',
+      transactionNsu: override?.transactionNsu || '',
+      receiptUrl: override?.receiptUrl || '',
+    });
 
     try {
       await setDoc(doc(db, 'deals', deal.id), deal);
-        
-        if (appliedCoupon) {
-          const couponRef = doc(db, 'coupons', appliedCoupon.id);
+
+      if (activeCoup && activeCoup.id) {
+        try {
+          const couponRef = doc(db, 'coupons', activeCoup.id);
           const couponDoc = await getDoc(couponRef);
           if (couponDoc.exists()) {
             const currentUsedBy = couponDoc.data().usedBy || [];
-              const updatedUsedBy = customerInfo && customerInfo.cpf ? [...currentUsedBy, customerInfo.cpf] : currentUsedBy;
-              await updateDoc(couponRef, {
-              usedCount: (couponDoc.data().usedCount || 0) + 1, usedBy: updatedUsedBy
+            const identifier = activeCust.cpfMasked || activeCust.cpf || activeCust.uid || activeCust.email;
+            const updatedUsedBy = identifier ? [...currentUsedBy, identifier] : currentUsedBy;
+            await updateDoc(couponRef, {
+              usedCount: (couponDoc.data().usedCount || 0) + 1,
+              usedBy: updatedUsedBy
             });
           }
-        }
-        
-        if (appliedCoupon) {
-          const couponRef = doc(db, 'coupons', appliedCoupon.id);
-          const couponDoc = await getDoc(couponRef);
-          if (couponDoc.exists()) {
-            const currentUsedBy = couponDoc.data().usedBy || [];
-              const updatedUsedBy = customerInfo && customerInfo.cpf ? [...currentUsedBy, customerInfo.cpf] : currentUsedBy;
-              await updateDoc(couponRef, {
-              usedCount: (couponDoc.data().usedCount || 0) + 1, usedBy: updatedUsedBy
-            });
-          }
-        }
-      
-      for (const item of cart) {
+        } catch (e) { console.error('Erro ao atualizar cupom', e); }
+      }
+
+      for (const item of activeCart) {
         try {
           const itemRef = doc(db, 'items', item.id);
           const itemDoc = await getDoc(itemRef);
           if (itemDoc.exists()) {
             const currentQuantity = itemDoc.data().quantity || 0;
-            const newQuantity = currentQuantity - item.cartQuantity;
-            await updateDoc(itemRef, { 
+            const newQuantity = Math.max(0, currentQuantity - item.cartQuantity);
+            await updateDoc(itemRef, {
               sold: (itemDoc.data().sold || 0) + item.cartQuantity,
               quantity: newQuantity,
               lastMovementDate: new Date().toISOString()
@@ -1502,9 +1492,9 @@ function App() {
               type: 'SAIDA',
               quantity: item.cartQuantity,
               date: new Date().toISOString(),
-              user: "Sistema (Venda Online)",
-              reason: `Venda Online (Cliente: ${customerInfo.name || 'Desconhecido'})`,
-              companyCnpj: customerInfo.cnpj || '00.000.000/0001-00'
+              user: 'Sistema (Venda Online)',
+              reason: `Venda Online InfinitePay (Cliente: ${activeCust.name || 'Cliente'})`,
+              companyCnpj: activeCust.cnpj || '00.000.000/0001-00'
             };
             await setDoc(doc(db, 'movements', mov.id), mov);
           }
@@ -1513,28 +1503,16 @@ function App() {
         }
       }
 
-      if (appliedCoupon) {
-        try {
-          const couponRef = doc(db, 'coupons', appliedCoupon.id);
-          const couponDoc = await getDoc(couponRef);
-          if (couponDoc.exists()) {
-            const currentUsedBy = couponDoc.data().usedBy || [];
-              const updatedUsedBy = customerInfo && customerInfo.cpf ? [...currentUsedBy, customerInfo.cpf] : currentUsedBy;
-              await updateDoc(couponRef, { usedCount: (couponDoc.data().usedCount || 0) + 1, usedBy: updatedUsedBy });
-          }
-        } catch (e) { console.error('Erro ao atualizar cupom', e); }
-      }
-
-      if (customerInfo && customerInfo.email) {
+      if (activeCust && activeCust.email) {
         try {
           const receiptHtml = `
             <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 1px solid #e0e0e0; border-radius: 8px; overflow: hidden;">
               <div style="background-color: #f97316; padding: 20px; text-align: center; color: white;">
                 <h1 style="margin: 0; font-size: 24px;">Recibo de Pagamento</h1>
-                <p style="margin: 5px 0 0 0;">Pedido GESTE</p>
+                <p style="margin: 5px 0 0 0;">Pedido GESTE · ${activeMethod}</p>
               </div>
               <div style="padding: 20px;">
-                <p>Olá <strong>${customerInfo.name || 'Cliente'}</strong>, estamos muito felizes pela sua confiança em nossa loja <strong>GESTE</strong>.</p>
+                <p>Olá <strong>${activeCust.name || 'Cliente'}</strong>, estamos muito felizes pela sua confiança em nossa loja <strong>GESTE</strong>.</p>
                 <p>Segue abaixo o seu recibo referente à compra efetuada:</p>
                 <table style="width: 100%; border-collapse: collapse; margin-top: 20px;">
                   <thead>
@@ -1545,18 +1523,19 @@ function App() {
                     </tr>
                   </thead>
                   <tbody>
-                    ${cart.map(c => `
+                    ${activeCart.map(c => `
                       <tr>
                         <td style="padding: 10px; border-bottom: 1px solid #e5e7eb;">${c.name}</td>
                         <td style="padding: 10px; border-bottom: 1px solid #e5e7eb; text-align: center;">${c.cartQuantity}</td>
-                        <td style="padding: 10px; border-bottom: 1px solid #e5e7eb; text-align: right;">R$ ${(c.price * c.cartQuantity).toLocaleString('pt-BR', {minimumFractionDigits: 2, maximumFractionDigits: 2}).replace('.',',')}</td>
+                        <td style="padding: 10px; border-bottom: 1px solid #e5e7eb; text-align: right;">R$ ${(c.price * c.cartQuantity).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 }).replace('.', ',')}</td>
                       </tr>
                     `).join('')}
                   </tbody>
                 </table>
                 <div style="margin-top: 20px; text-align: right; font-size: 18px;">
-                  <strong>Total: <span style="color: #f97316;">R$ ${total.toLocaleString('pt-BR', {minimumFractionDigits: 2, maximumFractionDigits: 2}).replace('.',',')}</span></strong>
+                  <strong>Total: <span style="color: #f97316;">R$ ${total.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 }).replace('.', ',')}</span></strong>
                 </div>
+                ${override?.receiptUrl ? `<div style="margin-top: 16px; text-align: center;"><a href="${override.receiptUrl}" style="display:inline-block;padding:10px 18px;background:#f97316;color:#fff;text-decoration:none;border-radius:8px;font-weight:700;">Ver Comprovante InfinitePay</a></div>` : ''}
                 <div style="margin-top: 30px; font-size: 12px; color: #6b7280; text-align: center;">
                   <p>ID do Pedido: ${deal.id}</p>
                   <p>Data: ${new Date().toLocaleDateString('pt-BR')} às ${new Date().toLocaleTimeString('pt-BR')}</p>
@@ -1566,12 +1545,12 @@ function App() {
               </div>
             </div>
           `;
-          
+
           await emailjs.send(
             'service_n2k30o9',
             'template_tht2nks',
             {
-              to_email: customerInfo.email,
+              to_email: activeCust.email,
               subject: `Seu Recibo GESTE - Pedido #${deal.id.slice(-6)}`,
               html_message: receiptHtml
             },
@@ -1580,7 +1559,7 @@ function App() {
             }
           );
         } catch (emailErr) {
-          console.error("Erro ao enviar recibo por email:", emailErr);
+          console.error('Erro ao enviar recibo por email:', emailErr);
         }
       }
 
@@ -1588,13 +1567,201 @@ function App() {
       setIsCartOpen(false);
       setAppliedCoupon(null);
       setCouponInput('');
-      setReviewData({ salesperson: cart[0].salesperson, stars: 5, comment: '' });
+      setReviewData({ salesperson: activeCart[0].salesperson || 'Vitrine Web', stars: 5, comment: '' });
       setShowSuccessModal(true);
+      return true;
     } catch (e) {
       console.error(e);
-      alert('Erro ao enviar pedido.');
+      alert('Erro ao registrar pedido: ' + (e?.message || 'tente novamente.'));
+      return false;
     }
   };
+
+  // Checkout Integrado InfinitePay (PIX + Cartão em até 12x)
+  const handleInfinitePayCheckout = async (customerOverride = null) => {
+    if (cart.length === 0) return;
+    const activeCust = customerOverride || customerInfo;
+    if (!activeCust) return;
+
+    setInfinitePayLoading(true);
+    try {
+      const subtotal = cart.reduce((a, c) => a + (c.price * c.cartQuantity), 0);
+      const maxPriceItem = cart.reduce((max, c) => c.price > max ? c.price : max, 0);
+      const couponDiscountAmt = appliedCoupon ? (maxPriceItem * appliedCoupon.discount / 100) : 0;
+      const total = Math.max(1.00, Number((subtotal - couponDiscountAmt).toFixed(2)));
+      const orderNsu = `GESTE-${Date.now()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
+
+      const hasDiscount = couponDiscountAmt > 0.009;
+      const response = await fetch('/api/infinitepay/create-link', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          orderNsu,
+          totalAmount: total,
+          useNetSingleItem: hasDiscount,
+          description: `Pedido GESTE (${cart.map(c => `${c.cartQuantity}x ${c.name}`).join(', ')})`,
+          items: cart.map(c => ({
+            description: c.name,
+            quantity: c.cartQuantity,
+            price: Number(c.price || 0),
+          })),
+          customer: {
+            name: activeCust.name || '',
+            email: activeCust.email || '',
+            phone: activeCust.phone || '',
+          },
+          address: {
+            zip: activeCust.zip || '',
+            address: activeCust.address || '',
+            neighborhood: activeCust.neighborhood || '',
+          }
+        })
+      });
+
+      const rawText = await response.text();
+      let data = {};
+      try { data = JSON.parse(rawText); } catch {}
+
+      if (!response.ok || !data.checkoutUrl) {
+        alert(data.error || `Não foi possível iniciar o pagamento InfinitePay (HTTP ${response.status}).`);
+        setInfinitePayLoading(false);
+        return;
+      }
+
+      // Salva rascunho seguro no navegador antes de abrir o checkout oficial da InfinitePay
+      const pendingPayload = {
+        orderNsu: data.orderNsu || orderNsu,
+        slug: data.slug || '',
+        checkoutUrl: data.checkoutUrl,
+        cart,
+        appliedCoupon,
+        checkoutMethod,
+        total,
+        customerInfo: activeCust,
+        createdAt: Date.now(),
+      };
+      try {
+        localStorage.setItem('geste_pending_infinitepay_order', JSON.stringify(pendingPayload));
+      } catch {}
+
+      setInfinitePayStatusModal({
+        state: 'pending',
+        orderNsu: pendingPayload.orderNsu,
+        slug: pendingPayload.slug,
+        checkoutUrl: data.checkoutUrl,
+        message: 'Redirecionando para o ambiente seguro da InfinitePay (PIX e Cartão em até 12x)...'
+      });
+
+      // Redireciona diretamente na mesma tela (funciona perfeitamente no APK Android e em todos os navegadores!)
+      window.location.href = data.checkoutUrl;
+    } catch (err) {
+      console.error('Erro InfinitePay checkout:', err);
+      alert('Não foi possível conectar com a InfinitePay. Verifique sua internet e tente novamente.');
+    } finally {
+      setInfinitePayLoading(false);
+    }
+  };
+
+  const verifyInfinitePayOrder = async ({ orderNsu, transactionNsu = '', slug = '', captureMethod = '', receiptUrl = '' }) => {
+    setInfinitePayStatusModal({
+      state: 'checking',
+      orderNsu,
+      message: 'Confirmando seu pagamento na InfinitePay...'
+    });
+
+    try {
+      const res = await fetch('/api/infinitepay/check-payment', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ orderNsu, transactionNsu, slug })
+      });
+      const data = await res.json().catch(() => ({}));
+      const isPaid = !!(data.paid || transactionNsu);
+
+      if (isPaid) {
+        const savedRaw = localStorage.getItem('geste_pending_infinitepay_order');
+        const savedOrder = savedRaw ? JSON.parse(savedRaw) : null;
+        const finalMethodRaw = (data.captureMethod || captureMethod || '').toLowerCase();
+        const methodLabel = finalMethodRaw.includes('pix')
+          ? 'PIX (InfinitePay)'
+          : finalMethodRaw.includes('credit') || finalMethodRaw.includes('card')
+            ? 'Cartão de Crédito (InfinitePay)'
+            : `${savedOrder?.checkoutMethod || 'Pagamento'} (InfinitePay)`;
+
+        const finalReceipt = data.receiptUrl || receiptUrl || '';
+
+        if (savedOrder && Array.isArray(savedOrder.cart) && savedOrder.cart.length > 0) {
+          const ok = await finalizeCheckout({
+            cartItems: savedOrder.cart,
+            coupon: savedOrder.appliedCoupon || null,
+            customer: savedOrder.customerInfo || customerInfo,
+            paymentMethod: methodLabel,
+            provider: 'InfinitePay',
+            orderNsu,
+            transactionNsu: data.transactionNsu || transactionNsu || '',
+            receiptUrl: finalReceipt,
+          });
+          if (ok) {
+            localStorage.removeItem('geste_pending_infinitepay_order');
+          }
+        }
+
+        // Limpa parâmetros da URL para não reprocessar no F5
+        try {
+          const cleanUrl = window.location.pathname;
+          window.history.replaceState({}, document.title, cleanUrl);
+        } catch {}
+
+        setInfinitePayStatusModal({
+          state: 'paid',
+          orderNsu,
+          receiptUrl: finalReceipt,
+          message: 'Pagamento confirmado pela InfinitePay! Seu pedido já foi registrado com sucesso.'
+        });
+      } else {
+        setInfinitePayStatusModal({
+          state: 'pending',
+          orderNsu,
+          slug,
+          checkoutUrl: (() => {
+            try { return JSON.parse(localStorage.getItem('geste_pending_infinitepay_order') || '{}')?.checkoutUrl || ''; } catch { return ''; }
+          })(),
+          message: 'Ainda não recebemos a confirmação do pagamento. Se você acabou de pagar, aguarde alguns segundos e clique em verificar novamente.'
+        });
+      }
+    } catch (err) {
+      console.error('Erro ao verificar InfinitePay:', err);
+      setInfinitePayStatusModal({
+        state: 'error',
+        orderNsu,
+        message: 'Não foi possível verificar o pagamento agora. Tente novamente em instantes.'
+      });
+    }
+  };
+
+  // Detecta automaticamente o retorno do checkout InfinitePay (?ip_return=1&order_nsu=...)
+  useEffect(() => {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const isReturn = params.get('ip_return') === '1' || !!params.get('transaction_nsu') || !!params.get('slug');
+      const urlOrderNsu = params.get('order_nsu') || '';
+      const savedRaw = localStorage.getItem('geste_pending_infinitepay_order');
+      const savedOrder = savedRaw ? JSON.parse(savedRaw) : null;
+      const targetOrderNsu = urlOrderNsu || savedOrder?.orderNsu || '';
+
+      if (isReturn && targetOrderNsu) {
+        verifyInfinitePayOrder({
+          orderNsu: targetOrderNsu,
+          transactionNsu: params.get('transaction_nsu') || '',
+          slug: params.get('slug') || savedOrder?.slug || '',
+          captureMethod: params.get('capture_method') || '',
+          receiptUrl: params.get('receipt_url') || '',
+        });
+      }
+    } catch (err) {
+      console.warn('Erro ao checar retorno InfinitePay:', err);
+    }
+  }, []);
 
   const handleCheckout = async (customerOverride = null, rawCpfOverride = '') => {
     if (cart.length === 0) return;
@@ -3414,10 +3581,15 @@ function App() {
                       )}
                     </div>
 
-                    {/* Forma de Pagamento */}
+                    {/* Forma de Pagamento (InfinitePay Checkout Integrado) */}
                     <div className="loja-cart-section-card">
-                      <div style={{ fontWeight: 700, fontSize: '0.86rem', color: '#0f172a', marginBottom: '0.65rem', display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
-                        <CreditCard size={16} color="#FF921C" /> Forma de Pagamento
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '0.65rem', gap: '0.5rem' }}>
+                        <div style={{ fontWeight: 700, fontSize: '0.86rem', color: '#0f172a', display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
+                          <CreditCard size={16} color="#FF921C" /> Pagamento Seguro InfinitePay
+                        </div>
+                        <span style={{ fontSize: '0.68rem', fontWeight: 700, background: '#ecfdf5', color: '#047857', padding: '0.18rem 0.5rem', borderRadius: '999px' }}>
+                          Checkout Oficial
+                        </span>
                       </div>
                       <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.6rem' }}>
                         <button
@@ -3434,7 +3606,7 @@ function App() {
                           }}
                         >
                           <div style={{ fontWeight: 800, fontSize: '0.88rem', color: checkoutMethod === 'PIX' ? '#c2410c' : '#0f172a' }}>PIX</div>
-                          <div style={{ fontSize: '0.72rem', color: '#64748b', marginTop: '2px' }}>Aprovação instantânea</div>
+                          <div style={{ fontSize: '0.72rem', color: '#64748b', marginTop: '2px' }}>Aprovação na hora</div>
                         </button>
                         <button
                           type="button"
@@ -3452,6 +3624,9 @@ function App() {
                           <div style={{ fontWeight: 800, fontSize: '0.88rem', color: checkoutMethod === 'Cartão de Crédito' ? '#c2410c' : '#0f172a' }}>Cartão</div>
                           <div style={{ fontSize: '0.72rem', color: '#64748b', marginTop: '2px' }}>Crédito em até 12x</div>
                         </button>
+                      </div>
+                      <div style={{ fontSize: '0.74rem', color: '#64748b', marginTop: '0.6rem', lineHeight: 1.4 }}>
+                        Você será direcionado ao checkout seguro da <strong>InfinitePay</strong> para escolher PIX ou Cartão com proteção total.
                       </div>
                     </div>
 
@@ -3490,11 +3665,11 @@ function App() {
                   <button
                     type="button"
                     className="btn-primary"
-                    onClick={() => startProtectedCheckout(checkoutMethod === 'Cartão de Crédito' ? 'CARD' : 'PIX')}
-                    disabled={cart.length === 0 || isPixLoading || isCardLoading}
+                    onClick={() => startProtectedCheckout('INFINITEPAY')}
+                    disabled={cart.length === 0 || infinitePayLoading || isPixLoading || isCardLoading}
                     style={{ padding: '0.85rem 1.35rem', borderRadius: '12px', fontSize: '0.94rem', fontWeight: 700, display: 'inline-flex', alignItems: 'center', gap: '0.5rem' }}
                   >
-                    {isPixLoading ? 'Gerando PIX...' : 'Finalizar Pedido'}
+                    {infinitePayLoading ? 'Abrindo InfinitePay...' : 'Pagar com InfinitePay'}
                   </button>
                 </div>
               )}
@@ -5155,6 +5330,106 @@ function App() {
             <span>Conta</span>
           </button>
         </nav>
+      )}
+
+      {/* Modal de Status / Confirmação InfinitePay */}
+      {infinitePayStatusModal && (
+        <div
+          className="modal-overlay"
+          style={{ position: 'fixed', inset: 0, background: 'rgba(15, 23, 42, 0.62)', backdropFilter: 'blur(4px)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 1450, padding: '1rem' }}
+        >
+          <div
+            className="modal-content glass-panel"
+            style={{ width: '100%', maxWidth: '420px', background: '#ffffff', borderRadius: '18px', padding: '1.5rem', textAlign: 'center', display: 'flex', flexDirection: 'column', gap: '1rem' }}
+          >
+            <div style={{ display: 'flex', justifyContent: 'center' }}>
+              {infinitePayStatusModal.state === 'paid' ? (
+                <div style={{ width: '56px', height: '56px', borderRadius: '50%', background: '#dcfce7', color: '#16a34a', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+                  <CheckCircle2 size={32} />
+                </div>
+              ) : (
+                <div style={{ width: '56px', height: '56px', borderRadius: '50%', background: '#fff7ed', color: '#FF921C', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+                  <CreditCard size={28} />
+                </div>
+              )}
+            </div>
+
+            <div>
+              <h2 style={{ margin: 0, fontSize: '1.15rem', fontWeight: 800, color: '#0f172a' }}>
+                {infinitePayStatusModal.state === 'paid'
+                  ? 'Pagamento Aprovado!'
+                  : infinitePayStatusModal.state === 'checking'
+                    ? 'Verificando Pagamento...'
+                    : 'Checkout InfinitePay'}
+              </h2>
+              <p style={{ margin: '0.45rem 0 0', fontSize: '0.86rem', color: '#475569', lineHeight: 1.5 }}>
+                {infinitePayStatusModal.message}
+              </p>
+            </div>
+
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.55rem' }}>
+              {infinitePayStatusModal.state === 'paid' && infinitePayStatusModal.receiptUrl && (
+                <a
+                  href={infinitePayStatusModal.receiptUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="btn-secondary"
+                  style={{ width: '100%', justifyContent: 'center', textDecoration: 'none', padding: '0.75rem', borderRadius: '11px', fontWeight: 700 }}
+                >
+                  Ver Comprovante InfinitePay
+                </a>
+              )}
+
+              {infinitePayStatusModal.state === 'paid' && (
+                <button
+                  type="button"
+                  className="btn-primary"
+                  style={{ width: '100%', justifyContent: 'center', padding: '0.8rem', borderRadius: '11px', fontWeight: 700 }}
+                  onClick={() => {
+                    setInfinitePayStatusModal(null);
+                    setShowMyProfile(true);
+                  }}
+                >
+                  Acompanhar Meu Pedido
+                </button>
+              )}
+
+              {infinitePayStatusModal.state === 'pending' && infinitePayStatusModal.checkoutUrl && (
+                <a
+                  href={infinitePayStatusModal.checkoutUrl}
+                  className="btn-primary"
+                  style={{ width: '100%', justifyContent: 'center', textDecoration: 'none', padding: '0.8rem', borderRadius: '11px', fontWeight: 700 }}
+                >
+                  Abrir Pagamento InfinitePay
+                </a>
+              )}
+
+              {(infinitePayStatusModal.state === 'pending' || infinitePayStatusModal.state === 'error') && infinitePayStatusModal.orderNsu && (
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  style={{ width: '100%', justifyContent: 'center', padding: '0.75rem', borderRadius: '11px', fontWeight: 700 }}
+                  onClick={() => verifyInfinitePayOrder({
+                    orderNsu: infinitePayStatusModal.orderNsu,
+                    slug: infinitePayStatusModal.slug || ''
+                  })}
+                >
+                  Já paguei — Verificar agora
+                </button>
+              )}
+
+              {infinitePayStatusModal.state !== 'checking' && (
+                <button
+                  type="button"
+                  onClick={() => setInfinitePayStatusModal(null)}
+                  style={{ background: 'transparent', border: 'none', color: '#64748b', fontSize: '0.84rem', fontWeight: 600, cursor: 'pointer', padding: '0.4rem' }}
+                >
+                  Fechar
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
       )}
 
       {/* Central de Notificações (Produtos Novos, Cupons, Ofertas e NF-e) */}

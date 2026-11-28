@@ -15,10 +15,15 @@ const PORT = process.env.PORT || 3000;
 // Segredos carregados das variáveis de ambiente do Render (NUNCA expostos no front-end!)
 const MP_ACCESS_TOKEN = process.env.MP_ACCESS_TOKEN || '';
 const MP_WEBHOOK_SECRET = process.env.MP_WEBHOOK_SECRET || '';
-const DATA_ENCRYPTION_SECRET = process.env.DATA_ENCRYPTION_KEY || process.env.MP_ACCESS_TOKEN || 'geste-dev-fallback-key-change-in-render';
+const INFINITEPAY_API_KEY = (process.env.INFINITEPAY_API_KEY || '').trim();
+const INFINITEPAY_HANDLE = (process.env.INFINITEPAY_HANDLE || '').trim().replace(/^[$@]/, '');
+const DATA_ENCRYPTION_SECRET = process.env.DATA_ENCRYPTION_KEY || INFINITEPAY_API_KEY || MP_ACCESS_TOKEN || 'geste-dev-fallback-key-change-in-render';
 
-if (!process.env.MP_ACCESS_TOKEN) {
-  console.warn('[SECURITY] Defina MP_ACCESS_TOKEN nas variáveis de ambiente do Render para processar pagamentos.');
+// Cache em memória dos pagamentos confirmados via Webhook da InfinitePay (últimas 24h)
+const confirmedInfinitePayOrders = new Map();
+
+if (!INFINITEPAY_API_KEY && !INFINITEPAY_HANDLE) {
+  console.warn('[SECURITY] Defina INFINITEPAY_API_KEY e INFINITEPAY_HANDLE nas variáveis de ambiente do Render para processar pagamentos InfinitePay.');
 }
 if (!process.env.DATA_ENCRYPTION_KEY) {
   console.warn('[SECURITY] Defina DATA_ENCRYPTION_KEY nas variáveis de ambiente do Render para criptografia AES-256-GCM de produção.');
@@ -179,6 +184,246 @@ app.post('/api/mp-webhook', (req, res) => {
   } catch (err) {
     console.error('Webhook verification error:', err);
     return res.status(400).json({ error: 'Falha na validação do webhook.' });
+  }
+});
+
+// =========================================================================
+// INFINITEPAY CHECKOUT INTEGRADO (PIX + Cartão até 12x)
+// Credenciais mantidas 100% no servidor (INFINITEPAY_API_KEY e INFINITEPAY_HANDLE)
+// =========================================================================
+
+app.get('/api/infinitepay/status', (req, res) => {
+  res.json({
+    configured: !!(INFINITEPAY_API_KEY || INFINITEPAY_HANDLE),
+    hasApiKey: !!INFINITEPAY_API_KEY,
+    hasHandle: !!INFINITEPAY_HANDLE,
+  });
+});
+
+app.post('/api/infinitepay/create-link', async (req, res) => {
+  try {
+    if (!INFINITEPAY_API_KEY && !INFINITEPAY_HANDLE) {
+      return res.status(503).json({
+        error: 'InfinitePay ainda não configurada no servidor. Adicione INFINITEPAY_API_KEY e INFINITEPAY_HANDLE nas variáveis de ambiente do serviço GESTE no Render.'
+      });
+    }
+
+    const { items, orderNsu, totalAmount, customer, address } = req.body || {};
+    const finalOrderNsu = String(orderNsu || `GESTE-${Date.now()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`);
+
+    // Monta itens em centavos (regra InfinitePay: inteiro em centavos, mínimo R$ 1,00 = 100)
+    let normalizedItems = [];
+    if (Array.isArray(items) && items.length > 0 && !req.body?.useNetSingleItem) {
+      normalizedItems = items.map((it) => ({
+        quantity: Math.max(1, parseInt(it.quantity, 10) || 1),
+        price: Math.max(100, Math.round(Number(it.price || 0) * 100)),
+        description: String(it.description || it.name || 'Produto GESTE').slice(0, 120),
+      }));
+    } else if (totalAmount && Number(totalAmount) > 0) {
+      normalizedItems = [{
+        quantity: 1,
+        price: Math.max(100, Math.round(Number(totalAmount) * 100)),
+        description: String(req.body?.description || `Pedido GESTE #${finalOrderNsu.slice(-6)}`).slice(0, 120),
+      }];
+    }
+
+    if (normalizedItems.length === 0) {
+      return res.status(400).json({ error: 'Nenhum item válido encontrado para gerar o pagamento.' });
+    }
+
+    const proto = req.headers['x-forwarded-proto'] || req.protocol || 'https';
+    const host = req.headers['x-forwarded-host'] || req.get('host');
+    const origin = `${proto}://${host}`;
+    const redirectUrl = `${origin}/?ip_return=1&order_nsu=${encodeURIComponent(finalOrderNsu)}`;
+    const webhookUrl = `${origin}/api/infinitepay-webhook`;
+
+    const payload = {
+      order_nsu: finalOrderNsu,
+      redirect_url: redirectUrl,
+      webhook_url: webhookUrl,
+      items: normalizedItems,
+    };
+    if (INFINITEPAY_HANDLE) {
+      payload.handle = INFINITEPAY_HANDLE;
+    }
+    if (customer && (customer.name || customer.email || customer.phone)) {
+      payload.customer = {};
+      if (customer.name) payload.customer.name = String(customer.name).trim();
+      if (customer.email) payload.customer.email = String(customer.email).trim();
+      const phoneDigits = String(customer.phone || '').replace(/\D/g, '');
+      if (phoneDigits.length >= 10) {
+        payload.customer.phone_number = phoneDigits.startsWith('55') ? `+${phoneDigits}` : `+55${phoneDigits}`;
+      }
+    }
+    if (address && address.zip) {
+      const cepDigits = String(address.zip).replace(/\D/g, '');
+      if (cepDigits.length === 8) {
+        payload.address = {
+          cep: cepDigits,
+          street: String(address.address || '').trim(),
+          neighborhood: String(address.neighborhood || '').trim(),
+          number: 'S/N',
+        };
+      }
+    }
+
+    const headers = { 'Content-Type': 'application/json' };
+    if (INFINITEPAY_API_KEY) {
+      headers['X-Api-Key'] = INFINITEPAY_API_KEY;
+    }
+
+    // Tenta os dois endpoints oficiais do Checkout Integrado InfinitePay em ordem inteligente
+    const endpoints = INFINITEPAY_API_KEY
+      ? ['https://api.checkout.infinitepay.io/links', 'https://api.infinitepay.io/invoices/public/checkout/links']
+      : ['https://api.infinitepay.io/invoices/public/checkout/links', 'https://api.checkout.infinitepay.io/links'];
+
+    let lastStatus = 500;
+    let lastErrorData = null;
+
+    for (const endpoint of endpoints) {
+      try {
+        const resp = await fetch(endpoint, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(payload),
+        });
+        const rawText = await resp.text();
+        let data = {};
+        try { data = JSON.parse(rawText); } catch { data = { message: rawText }; }
+
+        const checkoutUrl = data.url || data.checkout_url || data.link || data?.data?.url;
+        if (resp.ok && checkoutUrl) {
+          return res.json({
+            ok: true,
+            checkoutUrl,
+            orderNsu: finalOrderNsu,
+            slug: data.slug || data.invoice_slug || '',
+          });
+        }
+        lastStatus = resp.status;
+        lastErrorData = data;
+        console.warn(`[InfinitePay] ${endpoint} respondeu ${resp.status}:`, rawText.slice(0, 300));
+      } catch (netErr) {
+        console.warn(`[InfinitePay] Falha ao chamar ${endpoint}:`, netErr.message);
+        lastErrorData = { message: netErr.message };
+      }
+    }
+
+    const detail = lastErrorData?.message || lastErrorData?.error || JSON.stringify(lastErrorData || {});
+    return res.status(lastStatus >= 400 && lastStatus < 600 ? lastStatus : 502).json({
+      error: `Não foi possível gerar o link de pagamento na InfinitePay (${detail}). Verifique INFINITEPAY_API_KEY e INFINITEPAY_HANDLE no Render.`
+    });
+  } catch (err) {
+    console.error('Erro /api/infinitepay/create-link:', err);
+    return res.status(500).json({ error: 'Erro interno ao criar link InfinitePay.' });
+  }
+});
+
+app.post('/api/infinitepay/check-payment', async (req, res) => {
+  try {
+    const { orderNsu, transactionNsu, slug } = req.body || {};
+    if (!orderNsu) {
+      return res.status(400).json({ paid: false, error: 'orderNsu obrigatório.' });
+    }
+
+    // 1. Verifica cache imediato do Webhook recebido
+    const cached = confirmedInfinitePayOrders.get(String(orderNsu));
+    if (cached && cached.paid) {
+      return res.json({
+        paid: true,
+        status: 'paid',
+        captureMethod: cached.captureMethod || 'InfinitePay',
+        receiptUrl: cached.receiptUrl || '',
+        transactionNsu: cached.transactionNsu || transactionNsu || '',
+      });
+    }
+
+    // 2. Consulta oficial payment_check na API da InfinitePay
+    const payload = { order_nsu: String(orderNsu) };
+    if (INFINITEPAY_HANDLE) payload.handle = INFINITEPAY_HANDLE;
+    if (transactionNsu) payload.transaction_nsu = String(transactionNsu);
+    if (slug) payload.slug = String(slug);
+
+    const headers = { 'Content-Type': 'application/json' };
+    if (INFINITEPAY_API_KEY) headers['X-Api-Key'] = INFINITEPAY_API_KEY;
+
+    const endpoints = INFINITEPAY_API_KEY
+      ? ['https://api.checkout.infinitepay.io/payment_check', 'https://api.infinitepay.io/invoices/public/checkout/payment_check']
+      : ['https://api.infinitepay.io/invoices/public/checkout/payment_check', 'https://api.checkout.infinitepay.io/payment_check'];
+
+    for (const endpoint of endpoints) {
+      try {
+        const resp = await fetch(endpoint, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(payload),
+        });
+        const rawText = await resp.text();
+        let data = {};
+        try { data = JSON.parse(rawText); } catch {}
+
+        if (resp.ok) {
+          const isPaid = !!(
+            data.paid === true ||
+            data.success === true && data.paid !== false && (data.status === 'paid' || data.status === 'approved' || data.status === 'settled') ||
+            data.status === 'paid' ||
+            data.status === 'approved' ||
+            data.status === 'settled'
+          );
+          if (isPaid) {
+            confirmedInfinitePayOrders.set(String(orderNsu), {
+              paid: true,
+              captureMethod: data.capture_method || '',
+              receiptUrl: data.receipt_url || '',
+              transactionNsu: data.transaction_nsu || transactionNsu || '',
+              at: Date.now(),
+            });
+          }
+          return res.json({
+            paid: isPaid,
+            status: data.status || (isPaid ? 'paid' : 'pending'),
+            captureMethod: data.capture_method || '',
+            receiptUrl: data.receipt_url || '',
+            transactionNsu: data.transaction_nsu || transactionNsu || '',
+          });
+        }
+      } catch (err) {
+        console.warn(`[InfinitePay check] ${endpoint}:`, err.message);
+      }
+    }
+
+    return res.json({ paid: false, status: 'pending' });
+  } catch (err) {
+    console.error('Erro /api/infinitepay/check-payment:', err);
+    return res.status(500).json({ paid: false, error: 'Erro ao consultar pagamento.' });
+  }
+});
+
+app.post('/api/infinitepay-webhook', (req, res) => {
+  try {
+    const body = req.body || {};
+    const orderNsu = body.order_nsu || body.data?.order_nsu || '';
+    const status = String(body.status || body.event || '').toLowerCase();
+    const paidFlag = body.paid === true || status === 'paid' || status === 'settled' || status === 'approved' || !!body.transaction_nsu;
+
+    if (orderNsu && paidFlag) {
+      confirmedInfinitePayOrders.set(String(orderNsu), {
+        paid: true,
+        captureMethod: body.capture_method || body.data?.capture_method || '',
+        receiptUrl: body.receipt_url || body.data?.receipt_url || '',
+        transactionNsu: body.transaction_nsu || body.data?.transaction_nsu || '',
+        at: Date.now(),
+      });
+      // Limpa entradas muito antigas (> 24h)
+      const cutoff = Date.now() - 24 * 60 * 60 * 1000;
+      for (const [k, v] of confirmedInfinitePayOrders.entries()) {
+        if ((v?.at || 0) < cutoff) confirmedInfinitePayOrders.delete(k);
+      }
+    }
+    return res.status(200).json({ received: true });
+  } catch (err) {
+    console.error('Erro webhook InfinitePay:', err);
+    return res.status(200).json({ received: true });
   }
 });
 
