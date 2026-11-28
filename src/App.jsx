@@ -1,12 +1,21 @@
 import React, { useState, useEffect, useRef } from 'react';
 import './App.css';
 
-import { collection, query, where, onSnapshot, getDoc, getDocs, doc, setDoc, updateDoc } from 'firebase/firestore';
+import { collection, query, where, onSnapshot, getDoc, getDocs, doc, setDoc, updateDoc, deleteDoc } from 'firebase/firestore';
+import { createUserWithEmailAndPassword, signInWithEmailAndPassword, sendPasswordResetEmail, sendEmailVerification, signOut, deleteUser, onAuthStateChanged } from 'firebase/auth';
 import logo from './assets/logo.jpg';
 import { db, auth } from './firebase';
 import emailjs from '@emailjs/browser';
-import { Bell, Headset, User, ShoppingBag, Package, History, CreditCard, ShoppingCart, Search, Heart, Sparkles, Smartphone, Home, Tag, LogOut, Star, MapPin, FileText, ArrowLeft, MessageCircle, Ticket, Download } from 'lucide-react';
+import { Bell, Headset, User, ShoppingBag, Package, History, CreditCard, ShoppingCart, Search, Heart, Sparkles, Smartphone, Home, Tag, LogOut, Star, MapPin, FileText, ArrowLeft, MessageCircle, Ticket, Download, ShieldCheck, Eye, EyeOff, Trash2, CheckCircle2, Mail } from 'lucide-react';
 import AppInstallBanner, { isRunningInAndroidApp } from './components/AppInstallBanner';
+
+const maskCpfLocal = (value) => {
+  if (!value) return '';
+  if (String(value).includes('***')) return String(value);
+  const digits = String(value).replace(/\D/g, '');
+  if (digits.length === 11) return `***.${digits.slice(3, 6)}.${digits.slice(6, 9)}-**`;
+  return String(value);
+};
 
 const formatCardNumber = (value) => {
   const v = value.replace(/\D/g, '').substring(0, 16);
@@ -46,8 +55,36 @@ function Countdown({ endsAt }) {
 function App() {
   const [customerInfo, setCustomerInfo] = useState(() => JSON.parse(localStorage.getItem('vitrine_customer')) || null);
   const [loginMode, setLoginMode] = useState('login'); // 'login' | 'register'
-  const [loginForm, setLoginForm] = useState({ name: '', cnpj: '', phone: '', cpf: '', email: '' });
+  const [loginForm, setLoginForm] = useState({ name: '', cnpj: '', phone: '', cpf: '', email: '', password: '', birthday: '', acceptedTerms: false });
+  const [showLoginPassword, setShowLoginPassword] = useState(false);
+  const [authFeedback, setAuthFeedback] = useState(null);
+  const [isAuthLoading, setIsAuthLoading] = useState(false);
+  const [isEmailVerified, setIsEmailVerified] = useState(true);
+  const [showTermsModal, setShowTermsModal] = useState(false);
+  const [showCheckoutDataModal, setShowCheckoutDataModal] = useState(false);
+  const [pendingCheckoutMode, setPendingCheckoutMode] = useState(null);
+  const [checkoutForm, setCheckoutForm] = useState({ cpf: '', zip: '', address: '', neighborhood: '', city: '', state: '' });
+  const [isSavingCheckoutData, setIsSavingCheckoutData] = useState(false);
+  const [urlStoreParam] = useState(() => {
+    try {
+      const p = new URLSearchParams(window.location.search);
+      return (p.get('loja') || p.get('empresa') || '').trim();
+    } catch {
+      return '';
+    }
+  });
   const insideApp = isRunningInAndroidApp();
+
+  useEffect(() => {
+    const unsubAuth = onAuthStateChanged(auth, (fbUser) => {
+      if (fbUser) {
+        setIsEmailVerified(!!fbUser.emailVerified);
+      } else {
+        setIsEmailVerified(true);
+      }
+    });
+    return () => unsubAuth();
+  }, []);
 
   useEffect(() => {
     if (insideApp) {
@@ -136,7 +173,6 @@ function App() {
 
   const [pixPayment, setPixPayment] = useState(null);
   const [isPixLoading, setIsPixLoading] = useState(false);
-  const MP_ACCESS_TOKEN = "APP_USR-1632412567821548-091223-e95ce7374f7452b2a4a6935f02930030-1745666103";
 
   const [viewingProduct, setViewingProduct] = useState(null);
   const [activeImageIndex, setActiveImageIndex] = useState(0);
@@ -152,15 +188,24 @@ function App() {
   const [showViewedHistoryModal, setShowViewedHistoryModal] = useState(false);
   const [showOpinionsModal, setShowOpinionsModal] = useState(false);
 
+  const isCustomerDeal = (d) => {
+    if (!customerInfo || !d) return false;
+    if (customerInfo.uid && d.customerUid && d.customerUid === customerInfo.uid) return true;
+    if (customerInfo.email && d.customerEmail && d.customerEmail.toLowerCase() === customerInfo.email.toLowerCase()) return true;
+    if (customerInfo.cpf && d.customerCpf && d.customerCpf === customerInfo.cpf) return true;
+    if (customerInfo.name && d.client && d.client === customerInfo.name) return true;
+    return false;
+  };
+
   const unreadDealsCount = deals.filter(d => {
-    const isMyDeal = customerInfo && (d.customerCpf === customerInfo.cpf || d.client === customerInfo.name);
+    const isMyDeal = isCustomerDeal(d);
     if (isMyDeal && d.messages && d.messages.length > 0) {
       return d.messages[d.messages.length - 1].role === 'admin' && !d.clientRead;
     }
     return false;
   }).length;
 
-  const hasNfeNotification = customerInfo ? deals.some(d => (d.customerCpf === customerInfo.cpf || d.client === customerInfo.name) && d.nfeNotification) : false;
+  const hasNfeNotification = customerInfo ? deals.some(d => isCustomerDeal(d) && d.nfeNotification) : false;
 
   const [purchaseItem, setPurchaseItem] = useState(null);
   const [purchaseQuantity, setPurchaseQuantity] = useState(1);
@@ -232,81 +277,224 @@ function App() {
     });
   };
 
+  // Vincula automaticamente a empresa quando vem na URL (?loja=CNPJ) ou há apenas 1 loja ativa
+  const resolvedCompanyFromUrl = (() => {
+    if (!companies || companies.length === 0) return null;
+    if (urlStoreParam) {
+      const cleanParam = urlStoreParam.replace(/\D/g, '');
+      const matched = companies.find(c =>
+        (c.cnpj || '').replace(/\D/g, '') === cleanParam ||
+        (c.id || '').toLowerCase() === urlStoreParam.toLowerCase() ||
+        (c.name || '').toLowerCase() === urlStoreParam.toLowerCase()
+      );
+      if (matched) return matched;
+    }
+    if (companies.length === 1) return companies[0];
+    return null;
+  })();
+
+  useEffect(() => {
+    if (resolvedCompanyFromUrl && !loginForm.cnpj) {
+      setLoginForm(prev => ({ ...prev, cnpj: resolvedCompanyFromUrl.cnpj }));
+    }
+  }, [resolvedCompanyFromUrl]);
+
   const handleForgotPassword = async (e) => {
     e.preventDefault();
-    if (!loginForm.email) {
-      alert('Por favor, informe seu E-mail de cadastro no campo "E-mail" e clique em "Esqueci minha senha" novamente.');
+    const cleanEmail = (loginForm.email || '').trim().toLowerCase();
+    if (!cleanEmail) {
+      setAuthFeedback({
+        type: 'error',
+        title: 'Informe seu e-mail',
+        text: 'Digite seu e-mail no campo acima e toque novamente em "Esqueci minha senha".'
+      });
       return;
     }
+    setIsAuthLoading(true);
+    setAuthFeedback(null);
     try {
-      await sendPasswordResetEmail(auth, loginForm.email);
-      alert('Se o e-mail estiver cadastrado, um link de restauração de senha foi enviado para ele!');
+      auth.languageCode = 'pt-BR';
+      await sendPasswordResetEmail(auth, cleanEmail);
+      setAuthFeedback({
+        type: 'success',
+        title: 'E-mail de recuperação enviado!',
+        text: `Enviamos o link em português para ${cleanEmail}. Confira sua Caixa de Entrada e Spam, salve a nova senha e volte aqui para entrar.`
+      });
     } catch (error) {
       console.error(error);
-      alert('Erro ao enviar e-mail de recuperação.');
+      setAuthFeedback({
+        type: 'error',
+        title: 'Erro ao enviar e-mail',
+        text: error.code === 'auth/invalid-email'
+          ? 'O e-mail digitado parece inválido.'
+          : 'Não foi possível enviar o e-mail de recuperação. Tente novamente.'
+      });
+    } finally {
+      setIsAuthLoading(false);
     }
   };
 
+  const handleResendVerificationEmail = async () => {
+    if (!auth.currentUser) return;
+    try {
+      auth.languageCode = 'pt-BR';
+      await sendEmailVerification(auth.currentUser);
+      alert('E-mail de confirmação reenviado! Verifique sua caixa de entrada e spam.');
+    } catch (err) {
+      console.error(err);
+      alert('Aguarde alguns instantes antes de solicitar um novo e-mail de confirmação.');
+    }
+  };
 
+  const handleCheckEmailVerified = async () => {
+    if (!auth.currentUser) return;
+    try {
+      await auth.currentUser.reload();
+      if (auth.currentUser.emailVerified) {
+        setIsEmailVerified(true);
+        alert('E-mail confirmado com sucesso! Você já pode finalizar suas compras.');
+      } else {
+        alert('Seu e-mail ainda não foi confirmado. Clique no link enviado para sua caixa de entrada (ou spam) e tente novamente.');
+      }
+    } catch (err) {
+      console.error(err);
+    }
+  };
 
   const handleLogin = async (e) => {
     e.preventDefault();
-    const cpfRegex = /^\d{3}\.\d{3}\.\d{3}-\d{2}$/;
-    if (!cpfRegex.test(loginForm.cpf)) {
-      alert("Por favor, insira um CPF válido no formato 000.000.000-00");
-      return;
-    }
-    const cpfClean = loginForm.cpf.replace(/\D/g, '');
+    setAuthFeedback(null);
+    const cleanEmail = (loginForm.email || '').trim().toLowerCase();
+    const cleanPassword = loginForm.password || '';
 
     if (loginMode === 'login') {
-      try {
-        const custRef = doc(db, 'customers', cpfClean);
-        const custSnap = await getDoc(custRef);
-        if (custSnap.exists()) {
-          setCustomerInfo(custSnap.data());
-        } else {
-          alert("Cliente não encontrado. Por favor, crie uma conta.");
-        }
-      } catch (error) {
-        console.error("Login error:", error);
-        if (error.code === 'permission-denied') {
-          alert("ERRO DE PERMISSÃO: O banco de dados bloqueou o acesso. As Regras de Segurança do Firebase precisam ser ajustadas para permitir leitura.");
-        } else {
-          alert("Erro ao fazer login: " + error.message);
-        }
+      if (!cleanEmail || !cleanPassword) {
+        setAuthFeedback({ type: 'error', title: 'Campos obrigatórios', text: 'Preencha seu e-mail e senha para entrar.' });
+        return;
       }
-    } else {
-      if (loginForm.name && loginForm.cnpj && loginForm.phone && loginForm.email) {
-        const custRefCheck = doc(db, 'customers', cpfClean);
-        const custSnapCheck = await getDoc(custRefCheck);
-        if (custSnapCheck.exists()) {
-          alert('Esse CPF já está vinculado a outro cadastro.');
-          return;
-        }
+      setIsAuthLoading(true);
+      try {
+        try { await signOut(auth); } catch {}
+        const cred = await signInWithEmailAndPassword(auth, cleanEmail, cleanPassword);
+        const uid = cred.user.uid;
+        setIsEmailVerified(!!cred.user.emailVerified);
 
-        if (loginForm.password && loginForm.password.length >= 6) {
-          try {
-            await createUserWithEmailAndPassword(auth, loginForm.email, loginForm.password);
-          } catch(err) {
-            if (err.code === 'auth/email-already-in-use') {
-               alert('Este e-mail já está em uso.');
-            } else {
-               alert('Erro ao criar conta: ' + err.message);
-            }
-            return;
+        // 1) Tenta buscar na coleção segura clientes/{uid}
+        let foundData = null;
+        const clientSnap = await getDoc(doc(db, 'clientes', uid));
+        if (clientSnap.exists()) {
+          foundData = clientSnap.data();
+        } else {
+          // 2) Fallback para coleção customers por uid ou email
+          const custByUid = await getDoc(doc(db, 'customers', uid));
+          if (custByUid.exists()) {
+            foundData = custByUid.data();
+          } else {
+            const qEmail = query(collection(db, 'customers'), where('email', '==', cleanEmail));
+            const qSnap = await getDocs(qEmail);
+            if (!qSnap.empty) foundData = qSnap.docs[0].data();
           }
         }
 
-        const customerObj = {
-          name: loginForm.name,
-          cpf: loginForm.cpf,
-          cnpj: loginForm.cnpj,
-          phone: loginForm.phone,
-          email: loginForm.email,
-          createdAt: new Date().toISOString()
+        const effectiveCnpj = resolvedCompanyFromUrl?.cnpj || foundData?.cnpj || companies[0]?.cnpj || '';
+        const mergedProfile = {
+          uid,
+          name: foundData?.name || cred.user.displayName || cleanEmail.split('@')[0],
+          email: cleanEmail,
+          phone: foundData?.phone || '',
+          birthday: foundData?.birthday || '',
+          cpfMasked: foundData?.cpfMasked || maskCpfLocal(foundData?.cpf || ''),
+          cpfEncrypted: foundData?.cpfEncrypted || '',
+          cpfHash: foundData?.cpfHash || '',
+          cpf: foundData?.cpfMasked || foundData?.cpf || '',
+          cnpj: effectiveCnpj,
+          address: foundData?.address || '',
+          neighborhood: foundData?.neighborhood || '',
+          zip: foundData?.zip || '',
+          city: foundData?.city || '',
+          state: foundData?.state || '',
+          profileImage: foundData?.profileImage || '',
         };
-        await setDoc(doc(db, 'customers', cpfClean), customerObj);
-        
+
+        // Garante presença em clientes/{uid}
+        await setDoc(doc(db, 'clientes', uid), { ...mergedProfile, updatedAt: new Date().toISOString() }, { merge: true });
+        setCustomerInfo(mergedProfile);
+      } catch (error) {
+        console.error('Login error:', error);
+        let msg = 'E-mail ou senha incorretos. Confira seus dados e tente novamente.';
+        if (error.code === 'auth/invalid-email') msg = 'E-mail inválido. Verifique se há espaços extras.';
+        else if (error.code === 'auth/too-many-requests') msg = 'Muitas tentativas seguidas. Aguarde alguns minutos ou use "Esqueci minha senha".';
+        else if (error.code === 'auth/network-request-failed') msg = 'Sem conexão com a internet.';
+        setAuthFeedback({ type: 'error', title: 'Não foi possível entrar', text: msg });
+      } finally {
+        setIsAuthLoading(false);
+      }
+    } else {
+      const targetCnpj = resolvedCompanyFromUrl?.cnpj || loginForm.cnpj || companies[0]?.cnpj || '';
+      if (!loginForm.name.trim() || !cleanEmail || !cleanPassword || !loginForm.phone.trim()) {
+        setAuthFeedback({ type: 'error', title: 'Preencha os campos obrigatórios', text: 'Informe Nome Completo, E-mail, Senha (mín. 6 caracteres) e WhatsApp.' });
+        return;
+      }
+      if (cleanPassword.length < 6) {
+        setAuthFeedback({ type: 'error', title: 'Senha muito curta', text: 'Crie uma senha com pelo menos 6 caracteres.' });
+        return;
+      }
+      if (!loginForm.acceptedTerms) {
+        setAuthFeedback({ type: 'error', title: 'Termos e Privacidade (LGPD)', text: 'Marque a caixa concordando com os Termos de Uso e Política de Privacidade para criar sua conta.' });
+        return;
+      }
+      if (!targetCnpj) {
+        setAuthFeedback({ type: 'error', title: 'Selecione a loja', text: 'Escolha a empresa fornecedora para continuar.' });
+        return;
+      }
+
+      setIsAuthLoading(true);
+      try {
+        const cred = await createUserWithEmailAndPassword(auth, cleanEmail, cleanPassword);
+        const uid = cred.user.uid;
+
+        // Dispara verificação de e-mail em português
+        try {
+          auth.languageCode = 'pt-BR';
+          await sendEmailVerification(cred.user);
+        } catch (verErr) {
+          console.warn('Erro ao enviar verificação de e-mail:', verErr);
+        }
+        setIsEmailVerified(false);
+
+        const nowIso = new Date().toISOString();
+        const companyId = targetCnpj.replace(/\D/g, '') || 'default';
+        const customerObj = {
+          uid,
+          name: loginForm.name.trim(),
+          email: cleanEmail,
+          phone: loginForm.phone.trim(),
+          birthday: loginForm.birthday || '',
+          cnpj: targetCnpj,
+          cpf: '',
+          cpfMasked: '',
+          cpfEncrypted: '',
+          cpfHash: '',
+          lgpdConsentAt: nowIso,
+          createdAt: nowIso,
+        };
+
+        // 1) Cadastro global seguro: clientes/{uid}
+        await setDoc(doc(db, 'clientes', uid), customerObj, { merge: true });
+        // 2) Vínculo isolado com a loja: lojas/{empresaId}/clientes/{uid}
+        await setDoc(doc(db, 'lojas', companyId, 'clientes', uid), {
+          uid,
+          name: customerObj.name,
+          email: customerObj.email,
+          phone: customerObj.phone,
+          birthday: customerObj.birthday,
+          cnpj: targetCnpj,
+          lgpdConsentAt: nowIso,
+          createdAt: nowIso,
+        }, { merge: true });
+        // 3) Compatibilidade com painel do gestor (sem CPF aberto)
+        await setDoc(doc(db, 'customers', uid), customerObj, { merge: true });
+
         try {
           const welcomeHtml = `
             <div style="font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; color: #1F2937; max-width: 600px; margin: 0 auto; background: #ffffff; padding: 30px; border-radius: 12px; box-shadow: 0 8px 24px rgba(0,0,0,0.08); border-top: 5px solid #FF921C;">
@@ -361,15 +549,22 @@ function App() {
         }
 
         setCustomerInfo(customerObj);
-        setProfileData({ birthday: '', address: '', neighborhood: '', zip: '', city: '', state: '' });
-      } else {
-        alert("Por favor, preencha todos os campos obrigatórios.");
+        setProfileData({ name: customerObj.name, email: customerObj.email, phone: customerObj.phone, birthday: customerObj.birthday || '', address: '', neighborhood: '', zip: '', city: '', state: '', profileImage: '' });
+      } catch (err) {
+        console.error('Erro ao criar conta:', err);
+        let msg = 'Erro ao criar conta. Verifique os dados e tente novamente.';
+        if (err.code === 'auth/email-already-in-use') msg = 'Este e-mail já está cadastrado. Volte para "Já sou cliente" ou clique em "Esqueci minha senha".';
+        else if (err.code === 'auth/weak-password') msg = 'A senha precisa ter no mínimo 6 caracteres.';
+        else if (err.code === 'auth/invalid-email') msg = 'O e-mail informado não é válido.';
+        setAuthFeedback({ type: 'error', title: 'Não foi possível criar a conta', text: msg });
+      } finally {
+        setIsAuthLoading(false);
       }
     }
   };
 
   useEffect(() => {
-    if (customerInfo && customerInfo.cpf) {
+    if (customerInfo) {
       setProfileData({
         name: customerInfo.name || '',
         email: customerInfo.email || '',
@@ -388,16 +583,305 @@ function App() {
   const handleSaveProfile = async (e) => {
     e.preventDefault();
     if (!customerInfo) return;
-    const cpfClean = customerInfo.cpf.replace(/\D/g, '');
-    const updatedCustomer = { ...customerInfo, ...profileData };
+    const docId = customerInfo.uid || auth.currentUser?.uid || (customerInfo.cpf || '').replace(/\D/g, '') || customerInfo.email;
+    const updatedCustomer = { ...customerInfo, ...profileData, updatedAt: new Date().toISOString() };
     try {
-      await updateDoc(doc(db, 'customers', cpfClean), profileData);
+      if (customerInfo.uid || auth.currentUser?.uid) {
+        const uid = customerInfo.uid || auth.currentUser.uid;
+        const companyId = (customerInfo.cnpj || '').replace(/\D/g, '') || 'default';
+        await setDoc(doc(db, 'clientes', uid), updatedCustomer, { merge: true });
+        await setDoc(doc(db, 'lojas', companyId, 'clientes', uid), {
+          uid,
+          name: profileData.name,
+          email: profileData.email,
+          phone: profileData.phone,
+          birthday: profileData.birthday,
+          address: profileData.address,
+          neighborhood: profileData.neighborhood,
+          zip: profileData.zip,
+          city: profileData.city,
+          state: profileData.state,
+          updatedAt: new Date().toISOString(),
+        }, { merge: true });
+        if (profileData.zip || profileData.address) {
+          await setDoc(doc(db, 'clientes', uid, 'enderecos', 'principal'), {
+            zip: profileData.zip,
+            address: profileData.address,
+            neighborhood: profileData.neighborhood,
+            city: profileData.city,
+            state: profileData.state,
+            updatedAt: new Date().toISOString(),
+          }, { merge: true });
+        }
+      }
+      if (docId) {
+        await setDoc(doc(db, 'customers', docId), updatedCustomer, { merge: true });
+      }
       setCustomerInfo(updatedCustomer);
       alert('Perfil atualizado com sucesso!');
       setShowProfileModal(false);
     } catch (err) {
       console.error(err);
       alert('Erro ao atualizar perfil.');
+    }
+  };
+
+  // Direitos LGPD: Exportação dos dados pessoais do cliente
+  const handleExportMyData = () => {
+    if (!customerInfo) return;
+    const myDeals = deals.filter(isCustomerDeal);
+    const payload = {
+      exportadoEm: new Date().toISOString(),
+      plataforma: 'GESTE Loja',
+      dadosPessoais: {
+        nome: customerInfo.name,
+        email: customerInfo.email,
+        telefone: customerInfo.phone,
+        cpfMascarado: customerInfo.cpfMasked || maskCpfLocal(customerInfo.cpf),
+        dataNascimento: customerInfo.birthday || null,
+        endereco: {
+          cep: customerInfo.zip || '',
+          logradouro: customerInfo.address || '',
+          bairro: customerInfo.neighborhood || '',
+          cidade: customerInfo.city || '',
+          estado: customerInfo.state || '',
+        },
+        consentimentoLgpd: customerInfo.lgpdConsentAt || null,
+      },
+      pedidos: myDeals.map(d => ({
+        protocolo: d.id,
+        data: d.date,
+        status: d.shippingStatus || d.status,
+        valor: d.value,
+        itens: d.products || [],
+      })),
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `meus-dados-geste-${Date.now()}.json`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  };
+
+  // Direitos LGPD: Exclusão da conta e dados pessoais
+  const handleDeleteMyAccount = async () => {
+    if (!customerInfo) return;
+    const confirmed = window.confirm(
+      'Atenção (LGPD): Deseja realmente excluir sua conta e apagar seus dados pessoais desta loja? Esta ação não pode ser desfeita.'
+    );
+    if (!confirmed) return;
+    try {
+      const uid = customerInfo.uid || auth.currentUser?.uid;
+      const companyId = (customerInfo.cnpj || '').replace(/\D/g, '') || 'default';
+      if (uid) {
+        try { await deleteDoc(doc(db, 'clientes', uid, 'enderecos', 'principal')); } catch {}
+        try { await deleteDoc(doc(db, 'clientes', uid)); } catch {}
+        try { await deleteDoc(doc(db, 'lojas', companyId, 'clientes', uid)); } catch {}
+        try { await deleteDoc(doc(db, 'customers', uid)); } catch {}
+      }
+      if (auth.currentUser) {
+        try {
+          await deleteUser(auth.currentUser);
+        } catch (delErr) {
+          await signOut(auth);
+        }
+      }
+      localStorage.removeItem('vitrine_customer');
+      localStorage.removeItem('vitrine_cart');
+      setShowProfileModal(false);
+      setCustomerInfo(null);
+      alert('Seus dados pessoais e conta foram removidos conforme a LGPD.');
+    } catch (err) {
+      console.error('Erro ao excluir conta:', err);
+      alert('Para excluir a conta no Firebase Auth, faça login novamente e repita a solicitação.');
+    }
+  };
+
+  // Busca automática de CEP via ViaCEP no Checkout
+  const handleCheckoutZipChange = async (rawVal) => {
+    let digits = rawVal.replace(/\D/g, '').slice(0, 8);
+    let formatted = digits.length > 5 ? `${digits.slice(0, 5)}-${digits.slice(5)}` : digits;
+    setCheckoutForm(prev => ({ ...prev, zip: formatted }));
+    if (digits.length === 8) {
+      try {
+        const res = await fetch(`https://viacep.com.br/ws/${digits}/json/`);
+        const data = await res.json();
+        if (!data.erro) {
+          setCheckoutForm(prev => ({
+            ...prev,
+            zip: formatted,
+            address: data.logradouro || prev.address,
+            neighborhood: data.bairro || prev.neighborhood,
+            city: data.localidade || prev.city,
+            state: data.uf || prev.state,
+          }));
+        }
+      } catch {}
+    }
+  };
+
+  const handleCheckoutCpfChange = (rawVal) => {
+    let v = rawVal.replace(/\D/g, '').slice(0, 11);
+    v = v.replace(/(\d{3})(\d)/, '$1.$2');
+    v = v.replace(/(\d{3})(\d)/, '$1.$2');
+    v = v.replace(/(\d{3})(\d{1,2})$/, '$1-$2');
+    setCheckoutForm(prev => ({ ...prev, cpf: v }));
+  };
+
+  const proceedPaymentAfterGate = (mode) => {
+    if (mode === 'CARD') {
+      if (savedCards.length === 0) {
+        if (window.confirm('Você não tem cartões salvos. Deseja ir para Pagamentos para adicionar um?')) {
+          setIsCartOpen(false);
+          setShowPaymentModal(true);
+        }
+      } else {
+        setSelectedCard(savedCards[0]);
+        setShowCardCheckout(true);
+      }
+    } else {
+      handleCheckout();
+    }
+  };
+
+  // Gate progressivo do Checkout: verifica e-mail + exige CPF criptografado e endereço na 1ª compra
+  const startProtectedCheckout = async (mode) => {
+    if (auth.currentUser) {
+      try {
+        await auth.currentUser.reload();
+        setIsEmailVerified(!!auth.currentUser.emailVerified);
+        if (!auth.currentUser.emailVerified) {
+          const wantResend = window.confirm(
+            'Antes de finalizar sua compra, confirme seu e-mail clicando no link que enviamos para sua caixa de entrada (verifique também o Spam).\n\nDeseja reenviar o e-mail de confirmação agora?'
+          );
+          if (wantResend) {
+            await handleResendVerificationEmail();
+          }
+          return;
+        }
+      } catch (err) {
+        console.warn('Falha ao checar verificação de e-mail:', err);
+      }
+    }
+
+    const hasCpf = !!(customerInfo?.cpfEncrypted || customerInfo?.cpfMasked || (customerInfo?.cpf && customerInfo.cpf.replace(/\D/g, '').length === 11));
+    const hasAddress = !!(customerInfo?.zip && customerInfo?.address && customerInfo?.city && customerInfo?.state);
+
+    if (!hasCpf || !hasAddress) {
+      setCheckoutForm({
+        cpf: hasCpf ? (customerInfo.cpfMasked || maskCpfLocal(customerInfo.cpf)) : '',
+        zip: customerInfo?.zip || '',
+        address: customerInfo?.address || '',
+        neighborhood: customerInfo?.neighborhood || '',
+        city: customerInfo?.city || '',
+        state: customerInfo?.state || '',
+      });
+      setPendingCheckoutMode(mode);
+      setShowCheckoutDataModal(true);
+      return;
+    }
+
+    proceedPaymentAfterGate(mode);
+  };
+
+  const handleSaveCheckoutData = async (e) => {
+    e.preventDefault();
+    if (!customerInfo) return;
+    const alreadyHasEncrypted = !!(customerInfo.cpfEncrypted && customerInfo.cpfMasked);
+    const digitsCpf = (checkoutForm.cpf || '').replace(/\D/g, '');
+
+    if (!alreadyHasEncrypted && digitsCpf.length !== 11) {
+      alert('Informe um CPF válido com 11 dígitos para emissão de NF-e e validação do pagamento.');
+      return;
+    }
+    if (!checkoutForm.zip || !checkoutForm.address || !checkoutForm.city || !checkoutForm.state) {
+      alert('Preencha CEP, endereço, cidade e estado para a entrega.');
+      return;
+    }
+
+    setIsSavingCheckoutData(true);
+    try {
+      let cpfEncrypted = customerInfo.cpfEncrypted || '';
+      let cpfMasked = customerInfo.cpfMasked || '';
+      let cpfHash = customerInfo.cpfHash || '';
+
+      if (!alreadyHasEncrypted) {
+        const encRes = await fetch('/api/security/encrypt-cpf', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ cpf: checkoutForm.cpf }),
+        });
+        const encData = await encRes.json();
+        if (!encRes.ok) {
+          alert(encData.error || 'CPF inválido. Verifique os números digitados.');
+          setIsSavingCheckoutData(false);
+          return;
+        }
+        cpfEncrypted = encData.cpfEncrypted;
+        cpfMasked = encData.cpfMasked;
+        cpfHash = encData.cpfHash;
+      }
+
+      const uid = customerInfo.uid || auth.currentUser?.uid || cpfHash.slice(0, 20);
+      const companyId = (customerInfo.cnpj || '').replace(/\D/g, '') || 'default';
+      const nowIso = new Date().toISOString();
+
+      const updatedCustomer = {
+        ...customerInfo,
+        uid,
+        cpf: cpfMasked,
+        cpfMasked,
+        cpfEncrypted,
+        cpfHash,
+        zip: checkoutForm.zip.trim(),
+        address: checkoutForm.address.trim(),
+        neighborhood: checkoutForm.neighborhood.trim(),
+        city: checkoutForm.city.trim(),
+        state: checkoutForm.state.trim().toUpperCase(),
+        updatedAt: nowIso,
+      };
+
+      // Salva nas coleções seguras (CPF sempre criptografado + mascarado)
+      await setDoc(doc(db, 'clientes', uid), updatedCustomer, { merge: true });
+      await setDoc(doc(db, 'clientes', uid, 'enderecos', 'principal'), {
+        zip: updatedCustomer.zip,
+        address: updatedCustomer.address,
+        neighborhood: updatedCustomer.neighborhood,
+        city: updatedCustomer.city,
+        state: updatedCustomer.state,
+        updatedAt: nowIso,
+      }, { merge: true });
+      await setDoc(doc(db, 'lojas', companyId, 'clientes', uid), {
+        uid,
+        name: updatedCustomer.name,
+        email: updatedCustomer.email,
+        phone: updatedCustomer.phone,
+        cpfMasked,
+        cpfEncrypted,
+        zip: updatedCustomer.zip,
+        address: updatedCustomer.address,
+        neighborhood: updatedCustomer.neighborhood,
+        city: updatedCustomer.city,
+        state: updatedCustomer.state,
+        cnpj: updatedCustomer.cnpj,
+        updatedAt: nowIso,
+      }, { merge: true });
+      await setDoc(doc(db, 'customers', uid), updatedCustomer, { merge: true });
+
+      setCustomerInfo(updatedCustomer);
+      setShowCheckoutDataModal(false);
+      const modeToRun = pendingCheckoutMode || 'PIX';
+      setPendingCheckoutMode(null);
+      proceedPaymentAfterGate(modeToRun);
+    } catch (err) {
+      console.error('Erro ao salvar dados de checkout:', err);
+      alert('Não foi possível salvar os dados de entrega/faturamento. Tente novamente.');
+    } finally {
+      setIsSavingCheckoutData(false);
     }
   };
 
@@ -479,8 +963,12 @@ function App() {
       status: 'Ganho',
       date: new Date().toISOString(),
       companyCnpj: customerInfo.cnpj,
-      customerCpf: customerInfo.cpf,
-      source: 'vitrine', viewedByAdmin: false, viewedByAdmin: false,
+      customerUid: customerInfo.uid || auth.currentUser?.uid || '',
+      customerEmail: customerInfo.email || '',
+      customerCpf: customerInfo.cpfMasked || maskCpfLocal(customerInfo.cpf) || '',
+      cpfEncrypted: customerInfo.cpfEncrypted || '',
+      address: [customerInfo.address, customerInfo.neighborhood, customerInfo.city, customerInfo.state, customerInfo.zip].filter(Boolean).join(', '),
+      source: 'vitrine', viewedByAdmin: false,
       messages: [],
       shippingStatus: 'Recebido',
       paymentMethod: checkoutMethod
@@ -641,7 +1129,6 @@ function App() {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
-            'Authorization': `Bearer ${MP_ACCESS_TOKEN}`,
             'X-Idempotency-Key': Date.now().toString()
           },
           body: JSON.stringify({
@@ -681,11 +1168,7 @@ function App() {
     if (pixPayment && pixPayment.id) {
       intervalId = setInterval(async () => {
         try {
-          const res = await fetch(`/mp-api/v1/payments/${pixPayment.id}`, {
-            headers: {
-              'Authorization': `Bearer ${MP_ACCESS_TOKEN}`
-            }
-          });
+          const res = await fetch(`/mp-api/v1/payments/${pixPayment.id}`);
           const data = await res.json();
           if (data.status === 'approved') {
             clearInterval(intervalId);
@@ -762,7 +1245,6 @@ function App() {
                 method: 'POST',
                 headers: {
                   'Content-Type': 'application/json',
-                  'Authorization': `Bearer ${MP_ACCESS_TOKEN}`,
                   'X-Idempotency-Key': Date.now().toString()
                 },
                 body: JSON.stringify({
@@ -909,7 +1391,6 @@ function App() {
   };
 
   if (!customerInfo) {
-      const insideApp = isRunningInAndroidApp();
       return (
         <div className={`login-page-shell ${insideApp ? 'is-android-app' : ''}`}>
           <div className="responsive-admin-login-wrapper">
@@ -917,78 +1398,150 @@ function App() {
               <div className="responsive-admin-login-inner">
                 <div className="responsive-admin-login-brand">
                   <img src={logo} alt="Logo GESTE" className="login-brand-logo" />
-                  <h2>Bem-vindo à Loja</h2>
-                  <p>Identifique-se para acessar o catálogo de produtos.</p>
+                  <h2>{resolvedCompanyFromUrl ? `Bem-vindo à ${resolvedCompanyFromUrl.name}` : 'Bem-vindo à Loja'}</h2>
+                  <p>Entre com seu e-mail e senha para explorar o catálogo com segurança.</p>
                 </div>
 
                 <div className="login-mode-switch">
                   <button 
                     type="button" 
                     className={loginMode === 'login' ? 'btn-primary login-mode-btn' : 'btn-secondary login-mode-btn'} 
-                    onClick={() => setLoginMode('login')}
+                    onClick={() => { setLoginMode('login'); setAuthFeedback(null); }}
                   >
                     Já sou cliente
                   </button>
                   <button 
                     type="button" 
                     className={loginMode === 'register' ? 'btn-primary login-mode-btn' : 'btn-secondary login-mode-btn'} 
-                    onClick={() => setLoginMode('register')}
+                    onClick={() => { setLoginMode('register'); setAuthFeedback(null); }}
                   >
                     Criar Conta
                   </button>
                 </div>
 
+                {authFeedback && (
+                  <div
+                    style={{
+                      borderRadius: '12px',
+                      padding: '0.9rem 1rem',
+                      marginBottom: '1.25rem',
+                      fontSize: '0.84rem',
+                      lineHeight: 1.5,
+                      background: authFeedback.type === 'success' ? '#f0fdf4' : '#fef2f2',
+                      border: `1px solid ${authFeedback.type === 'success' ? '#bbf7d0' : '#fecaca'}`,
+                      color: authFeedback.type === 'success' ? '#166534' : '#991b1b',
+                    }}
+                  >
+                    <div style={{ fontWeight: 700, marginBottom: '0.2rem' }}>{authFeedback.title}</div>
+                    <div>{authFeedback.text}</div>
+                  </div>
+                )}
+
                 <form onSubmit={handleLogin}>
+                  {loginMode === 'register' && (
+                    <div className="form-group login-field">
+                      <label>Seu Nome Completo</label>
+                      <input 
+                        type="text" 
+                        required 
+                        placeholder="Ex: João da Silva" 
+                        value={loginForm.name}
+                        onChange={e => setLoginForm({ ...loginForm, name: e.target.value })}
+                      />
+                    </div>
+                  )}
+
                   <div className="form-group login-field">
-                    <label>CPF</label>
+                    <label>E-mail</label>
                     <input 
-                      type="text" 
-                      inputMode="numeric"
+                      type="email" 
                       required 
-                      placeholder="000.000.000-00" 
-                      value={loginForm.cpf}
-                      onChange={handleCpfChange}
+                      autoCapitalize="none"
+                      autoCorrect="off"
+                      spellCheck={false}
+                      autoComplete="email"
+                      placeholder="seu.email@exemplo.com"
+                      value={loginForm.email}
+                      onChange={e => setLoginForm({ ...loginForm, email: e.target.value })}
                     />
                   </div>
-                  
+
+                  <div className="form-group login-field">
+                    <label>Senha</label>
+                    <div style={{ position: 'relative', width: '100%' }}>
+                      <input 
+                        type={showLoginPassword ? 'text' : 'password'} 
+                        required 
+                        minLength={6}
+                        autoComplete={loginMode === 'login' ? 'current-password' : 'new-password'}
+                        placeholder={loginMode === 'login' ? 'Sua senha' : 'Crie uma senha (mín. 6 caracteres)'}
+                        value={loginForm.password}
+                        onChange={e => setLoginForm({ ...loginForm, password: e.target.value })}
+                        style={{ paddingRight: '46px' }}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowLoginPassword(!showLoginPassword)}
+                        aria-label="Mostrar ou ocultar senha"
+                        style={{
+                          position: 'absolute',
+                          right: '10px',
+                          top: '50%',
+                          transform: 'translateY(-50%)',
+                          background: 'transparent',
+                          border: 'none',
+                          padding: '6px',
+                          color: '#64748b',
+                          cursor: 'pointer',
+                          display: 'flex',
+                          alignItems: 'center',
+                        }}
+                      >
+                        {showLoginPassword ? <EyeOff size={19} /> : <Eye size={19} />}
+                      </button>
+                    </div>
+                  </div>
+
+                  {loginMode === 'login' && (
+                    <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: '-0.4rem', marginBottom: '1.25rem' }}>
+                      <button
+                        type="button"
+                        onClick={handleForgotPassword}
+                        disabled={isAuthLoading}
+                        style={{
+                          background: 'none',
+                          border: 'none',
+                          color: 'var(--primary-color)',
+                          fontSize: '0.86rem',
+                          fontWeight: 600,
+                          textDecoration: 'underline',
+                          cursor: 'pointer',
+                          padding: '0.2rem 0',
+                        }}
+                      >
+                        Esqueci minha senha
+                      </button>
+                    </div>
+                  )}
+
                   {loginMode === 'register' && (
                     <>
-                      <div className="form-group login-field">
-                        <label>CNPJ da Empresa (Fornecedor)</label>
-                        <select 
-                          required 
-                          value={loginForm.cnpj}
-                          onChange={handleCompanyChange}
-                        >
-                          <option value="">Selecione uma empresa...</option>
-                          {companies.map(comp => (
-                            <option key={comp.id || comp.cnpj} value={comp.cnpj}>{comp.name} - {comp.cnpj}</option>
-                          ))}
-                        </select>
-                      </div>
-                      <div className="form-group login-field">
-                        <label>Seu Nome Completo</label>
-                        <input 
-                          type="text" 
-                          required 
-                          placeholder="Ex: João da Silva" 
-                          value={loginForm.name}
-                          onChange={e => setLoginForm({ ...loginForm, name: e.target.value })}
-                        />
-                      </div>
-                      <div className="form-group login-field">
-                        <label>E-mail</label>
-                        <input 
-                          type="email" 
-                          required 
-                          autoCapitalize="none"
-                          autoCorrect="off"
-                          spellCheck={false}
-                          placeholder="seu.email@exemplo.com"
-                          value={loginForm.email}
-                          onChange={e => setLoginForm({ ...loginForm, email: e.target.value })}
-                        />
-                      </div>
+                      {!resolvedCompanyFromUrl && companies.length > 1 && (
+                        <div className="form-group login-field">
+                          <label>Selecione a Loja</label>
+                          <select 
+                            required 
+                            value={loginForm.cnpj}
+                            onChange={handleCompanyChange}
+                          >
+                            <option value="">Selecione uma loja...</option>
+                            {companies.map(comp => (
+                              <option key={comp.id || comp.cnpj} value={comp.cnpj}>{comp.name}</option>
+                            ))}
+                          </select>
+                        </div>
+                      )}
+
                       <div className="form-group login-field">
                         <label>Seu WhatsApp</label>
                         <input 
@@ -1001,17 +1554,70 @@ function App() {
                           maxLength="15"
                         />
                       </div>
+
+                      <div className="form-group login-field">
+                        <label>Data de Nascimento <span style={{ fontWeight: 400, color: '#94a3b8' }}>(opcional — ganhe cupom no aniversário)</span></label>
+                        <input 
+                          type="date" 
+                          value={loginForm.birthday}
+                          onChange={e => setLoginForm({ ...loginForm, birthday: e.target.value })}
+                        />
+                      </div>
+
+                      <label style={{ display: 'flex', alignItems: 'flex-start', gap: '0.6rem', fontSize: '0.82rem', color: '#475569', marginBottom: '1.25rem', cursor: 'pointer', lineHeight: 1.45 }}>
+                        <input
+                          type="checkbox"
+                          checked={loginForm.acceptedTerms}
+                          onChange={e => setLoginForm({ ...loginForm, acceptedTerms: e.target.checked })}
+                          style={{ marginTop: '3px', width: '16px', height: '16px', accentColor: 'var(--primary-color)', flexShrink: 0 }}
+                        />
+                        <span>
+                          Li e concordo com os{' '}
+                          <button
+                            type="button"
+                            onClick={() => setShowTermsModal(true)}
+                            style={{ background: 'none', border: 'none', color: 'var(--primary-color)', textDecoration: 'underline', padding: 0, fontWeight: 600, cursor: 'pointer', fontSize: '0.82rem' }}
+                          >
+                            Termos de Uso e Política de Privacidade (LGPD)
+                          </button>
+                          . CPF e endereço serão solicitados apenas no checkout com criptografia.
+                        </span>
+                      </label>
                     </>
                   )}
                   
-                  <button type="submit" className="btn-primary login-submit-btn">
-                    {loginMode === 'login' ? 'Entrar no Catálogo' : 'Acessar Catálogo'}
+                  <button type="submit" disabled={isAuthLoading} className="btn-primary login-submit-btn">
+                    {isAuthLoading ? 'Aguarde...' : (loginMode === 'login' ? 'Entrar no Catálogo' : 'Criar Conta Grátis')}
                   </button>
                 </form>
               </div>
             </div>
             {!insideApp && <div className="responsive-admin-login-image"></div>}
           </div>
+
+          {/* Modal Termos de Uso e Privacidade (LGPD) */}
+          {showTermsModal && (
+            <div className="modal-overlay" style={{ zIndex: 10060 }} onClick={() => setShowTermsModal(false)}>
+              <div className="modal-content glass-panel" style={{ maxWidth: '520px', width: '92%', maxHeight: '82vh', overflowY: 'auto' }} onClick={e => e.stopPropagation()}>
+                <div className="modal-header">
+                  <h2 style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', margin: 0, fontSize: '1.15rem' }}>
+                    <ShieldCheck size={20} style={{ color: 'var(--primary-color)' }} /> Privacidade e Termos (LGPD)
+                  </h2>
+                  <button className="close-btn" onClick={() => setShowTermsModal(false)}>×</button>
+                </div>
+                <div style={{ fontSize: '0.86rem', color: '#475569', lineHeight: 1.6, display: 'flex', flexDirection: 'column', gap: '0.75rem', marginTop: '0.75rem' }}>
+                  <p><strong>1. Coleta mínima e progressiva:</strong> No cadastro coletamos apenas Nome, E-mail, WhatsApp e, opcionalmente, Data de Nascimento. Seu CPF e endereço de entrega são solicitados somente na finalização da primeira compra.</p>
+                  <p><strong>2. Criptografia e proteção:</strong> Seu CPF é protegido por criptografia AES-256-GCM no servidor e exibido de forma mascarada (***.***.***-**), sendo utilizado exclusivamente para validação antifraude de pagamentos (Mercado Pago) e emissão de Nota Fiscal.</p>
+                  <p><strong>3. Pagamentos seguros:</strong> Os dados completos do seu cartão são tokenizados diretamente pelo Mercado Pago e nunca são armazenados em nosso banco de dados.</p>
+                  <p><strong>4. Seus direitos (LGPD):</strong> A qualquer momento, na tela <strong>Meu Perfil</strong>, você pode baixar uma cópia completa dos seus dados ou solicitar a exclusão definitiva da sua conta.</p>
+                </div>
+                <button type="button" className="btn-primary" style={{ width: '100%', justifyContent: 'center', marginTop: '1.25rem' }} onClick={() => { setLoginForm(prev => ({ ...prev, acceptedTerms: true })); setShowTermsModal(false); }}>
+                  Entendi e Concordo
+                </button>
+              </div>
+            </div>
+          )}
+
           <AppInstallBanner />
         </div>
       );
@@ -1283,7 +1889,7 @@ function App() {
                 </div>
                 <div>
                   <div style={{ fontWeight: 'bold', color: '#333', fontSize: '0.95rem' }}>{customerInfo.name}</div>
-                  <div style={{ fontSize: '0.75rem', color: '#666' }}>CPF: {customerInfo.cpf}</div>
+                  <div style={{ fontSize: '0.75rem', color: '#666' }}>{customerInfo.cpfMasked || maskCpfLocal(customerInfo.cpf) || customerInfo.email}</div>
                 </div>
               </div>
               
@@ -1388,6 +1994,7 @@ function App() {
                 <div style={{ height: '1px', background: '#eee', margin: '0.25rem 0' }} />
                 <button 
                   onClick={() => {
+                    signOut(auth).catch(() => {});
                     localStorage.removeItem('vitrine_customer');
                     setCustomerInfo(null);
                   }}
@@ -1464,6 +2071,47 @@ function App() {
 
       <div className="app-container vitrine-app-container">
 
+      {/* Aviso discreto de verificação de e-mail (não bloqueia navegação, exige confirmação no checkout) */}
+      {auth.currentUser && !isEmailVerified && (
+        <div
+          style={{
+            background: '#fffbeb',
+            border: '1px solid #fde68a',
+            borderRadius: '14px',
+            padding: '0.85rem 1rem',
+            marginTop: '0.75rem',
+            display: 'flex',
+            flexWrap: 'wrap',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: '0.65rem',
+            fontSize: '0.82rem',
+            color: '#92400e',
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flex: '1 1 200px' }}>
+            <Mail size={17} style={{ flexShrink: 0, color: '#d97706' }} />
+            <span><strong>Confirme seu e-mail</strong> ({customerInfo.email}) para liberar a finalização de compras.</span>
+          </div>
+          <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              onClick={handleResendVerificationEmail}
+              style={{ background: '#ffffff', border: '1px solid #f59e0b', color: '#b45309', borderRadius: '8px', padding: '0.35rem 0.7rem', fontSize: '0.76rem', fontWeight: 700, cursor: 'pointer' }}
+            >
+              Reenviar e-mail
+            </button>
+            <button
+              type="button"
+              onClick={handleCheckEmailVerified}
+              style={{ background: '#f59e0b', border: 'none', color: '#ffffff', borderRadius: '8px', padding: '0.35rem 0.7rem', fontSize: '0.76rem', fontWeight: 700, cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: '4px' }}
+            >
+              <CheckCircle2 size={14} /> Já confirmei
+            </button>
+          </div>
+        </div>
+      )}
+
       <main className="main-content" style={{ marginTop: insideApp ? '0.75rem' : '2rem' }}>
         {activeTab === 'conta' && insideApp ? (
           <div className="loja-account-hub">
@@ -1475,7 +2123,7 @@ function App() {
                 </div>
                 <div style={{ minWidth: 0, flex: 1 }}>
                   <div className="loja-hub-name">{customerInfo.name}</div>
-                  <div className="loja-hub-meta">CPF: {customerInfo.cpf || '—'}</div>
+                  <div className="loja-hub-meta">{customerInfo.cpfMasked ? `CPF: ${customerInfo.cpfMasked}` : 'CPF preenchido no 1º checkout'}</div>
                   {customerInfo.email && <div className="loja-hub-meta">{customerInfo.email}</div>}
                 </div>
               </div>
@@ -2011,21 +2659,7 @@ function App() {
             <div className="form-actions" style={{ justifyContent: 'space-between' }}>
               <button className="btn-secondary" onClick={() => setCart([])}>Esvaziar Carrinho</button>
               <button className="btn-primary" 
-                onClick={() => {
-                  if (checkoutMethod === 'Cartão de Crédito') {
-                    if (savedCards.length === 0) {
-                      if (window.confirm('Você não tem cartões salvos. Deseja ir para Pagamentos para adicionar um?')) {
-                        setIsCartOpen(false);
-                        setShowPaymentModal(true);
-                      }
-                    } else {
-                      setSelectedCard(savedCards[0]);
-                      setShowCardCheckout(true);
-                    }
-                  } else {
-                    handleCheckout();
-                  }
-                }}
+                onClick={() => startProtectedCheckout(checkoutMethod === 'Cartão de Crédito' ? 'CARD' : 'PIX')}
                 disabled={cart.length === 0 || isPixLoading || isCardLoading} 
                 style={{ gap: '0.5rem', display: 'flex', alignItems: 'center', justifyContent: 'center' }}
               >
@@ -2406,6 +3040,93 @@ function App() {
         </div>
       )}
 
+      {/* Modal Progressivo de Checkout: CPF (criptografado AES-256-GCM) + Endereço na 1ª compra */}
+      {showCheckoutDataModal && (
+        <div className="modal-overlay" style={{ zIndex: 1120 }}>
+          <div className="modal-content glass-panel" style={{ maxWidth: '460px', width: '94%', maxHeight: '90vh', overflowY: 'auto' }}>
+            <div className="modal-header">
+              <h2 style={{ margin: 0, fontSize: '1.15rem', display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                <ShieldCheck size={20} style={{ color: 'var(--primary-color)' }} /> Dados para Entrega e NF-e
+              </h2>
+              <button className="close-btn" onClick={() => setShowCheckoutDataModal(false)}>×</button>
+            </div>
+            <p style={{ fontSize: '0.82rem', color: '#64748b', margin: '0.35rem 0 1rem', lineHeight: 1.45 }}>
+              Complete uma única vez para validar o pagamento e emitir sua Nota Fiscal. Seu CPF é criptografado com segurança AES-256 no servidor.
+            </p>
+            <form onSubmit={handleSaveCheckoutData} style={{ display: 'flex', flexDirection: 'column', gap: '0.9rem' }}>
+              <div className="form-group">
+                <label>CPF *</label>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  required
+                  disabled={!!(customerInfo?.cpfEncrypted && customerInfo?.cpfMasked)}
+                  placeholder="000.000.000-00"
+                  value={checkoutForm.cpf}
+                  onChange={e => handleCheckoutCpfChange(e.target.value)}
+                  style={customerInfo?.cpfEncrypted ? { background: '#f1f5f9', cursor: 'not-allowed' } : undefined}
+                />
+              </div>
+              <div className="form-group">
+                <label>CEP * <span style={{ fontWeight: 400, color: '#94a3b8' }}>(preenche endereço automaticamente)</span></label>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  required
+                  placeholder="00000-000"
+                  value={checkoutForm.zip}
+                  onChange={e => handleCheckoutZipChange(e.target.value)}
+                />
+              </div>
+              <div className="form-group">
+                <label>Endereço / Rua e Número *</label>
+                <input
+                  type="text"
+                  required
+                  placeholder="Ex: Rua das Flores, 123"
+                  value={checkoutForm.address}
+                  onChange={e => setCheckoutForm(prev => ({ ...prev, address: e.target.value }))}
+                />
+              </div>
+              <div className="form-group">
+                <label>Bairro</label>
+                <input
+                  type="text"
+                  placeholder="Seu bairro"
+                  value={checkoutForm.neighborhood}
+                  onChange={e => setCheckoutForm(prev => ({ ...prev, neighborhood: e.target.value }))}
+                />
+              </div>
+              <div style={{ display: 'grid', gridTemplateColumns: '2fr 1fr', gap: '0.75rem' }}>
+                <div className="form-group">
+                  <label>Cidade *</label>
+                  <input
+                    type="text"
+                    required
+                    value={checkoutForm.city}
+                    onChange={e => setCheckoutForm(prev => ({ ...prev, city: e.target.value }))}
+                  />
+                </div>
+                <div className="form-group">
+                  <label>UF *</label>
+                  <input
+                    type="text"
+                    required
+                    maxLength={2}
+                    placeholder="SP"
+                    value={checkoutForm.state}
+                    onChange={e => setCheckoutForm(prev => ({ ...prev, state: e.target.value.toUpperCase() }))}
+                  />
+                </div>
+              </div>
+              <button type="submit" disabled={isSavingCheckoutData} className="btn-primary" style={{ width: '100%', justifyContent: 'center', marginTop: '0.5rem', padding: '0.9rem' }}>
+                {isSavingCheckoutData ? 'Criptografando e salvando...' : 'Salvar e Continuar Pagamento'}
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
+
       {/* Modal Meu Perfil */}
       {showProfileModal && (
         <div className="modal-overlay" style={{ zIndex: 1000 }}>
@@ -2446,8 +3167,8 @@ function App() {
                 <input type="text" value={profileData.name} onChange={e => setProfileData({...profileData, name: e.target.value})} />
               </div>
               <div className="form-group" style={{ marginBottom: '1rem' }}>
-                <label>CPF</label>
-                <input type="text" value={customerInfo?.cpf || ''} disabled title="O CPF não pode ser alterado" style={{ background: '#f3f4f6', cursor: 'not-allowed' }} />
+                <label>CPF (protegido por criptografia)</label>
+                <input type="text" value={customerInfo?.cpfMasked || maskCpfLocal(customerInfo?.cpf) || 'Será solicitado no 1º checkout'} disabled style={{ background: '#f3f4f6', cursor: 'not-allowed' }} />
               </div>
               <div className="form-group" style={{ marginBottom: '1rem' }}>
                 <label>Email</label>
@@ -2510,8 +3231,44 @@ function App() {
                   />
                 </div>
               </div>
-              <button type="submit" className="btn-primary" style={{ width: '100%' }}>Salvar Perfil</button>
+              <button type="submit" className="btn-primary" style={{ width: '100%', justifyContent: 'center' }}>Salvar Perfil</button>
             </form>
+
+            {/* Privacidade e Direitos LGPD */}
+            <div style={{ marginTop: '1.5rem', paddingTop: '1.25rem', borderTop: '1px solid #e5e7eb', display: 'flex', flexDirection: 'column', gap: '0.6rem' }}>
+              <div style={{ fontSize: '0.76rem', fontWeight: 700, color: '#64748b', textTransform: 'uppercase', letterSpacing: '0.05em', display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
+                <ShieldCheck size={15} style={{ color: 'var(--primary-color)' }} /> Privacidade e Dados (LGPD)
+              </div>
+              <button
+                type="button"
+                className="btn-secondary"
+                style={{ width: '100%', justifyContent: 'center', fontSize: '0.84rem', padding: '0.65rem' }}
+                onClick={handleExportMyData}
+              >
+                <Download size={15} /> Baixar cópia dos meus dados (JSON)
+              </button>
+              <button
+                type="button"
+                style={{
+                  width: '100%',
+                  justifyContent: 'center',
+                  fontSize: '0.84rem',
+                  padding: '0.65rem',
+                  borderRadius: '10px',
+                  border: '1px solid rgba(239, 68, 68, 0.35)',
+                  background: '#fef2f2',
+                  color: '#dc2626',
+                  fontWeight: 600,
+                  cursor: 'pointer',
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '0.45rem',
+                }}
+                onClick={handleDeleteMyAccount}
+              >
+                <Trash2 size={15} /> Excluir minha conta e dados
+              </button>
+            </div>
           </div>
         </div>
       )}
@@ -2573,11 +3330,11 @@ function App() {
             </div>
             
             <div className="loja-sheet-body" style={{ display: 'flex', flexDirection: 'column', gap: '0.9rem' }}>
-              {deals.filter(d => (d.customerCpf === customerInfo.cpf || d.client === customerInfo.name)).length === 0 ? (
+              {deals.filter(isCustomerDeal).length === 0 ? (
                 <div className="loja-empty-card">Você ainda não realizou nenhuma compra nesta loja.</div>
               ) : (
                 deals
-                  .filter(d => (d.customerCpf === customerInfo.cpf || d.client === customerInfo.name))
+                  .filter(isCustomerDeal)
                   .sort((a, b) => new Date(b.date) - new Date(a.date))
                   .map(deal => (
                   <div 
@@ -2756,11 +3513,11 @@ function App() {
             </div>
             
             <div className="loja-sheet-body" style={{ display: 'flex', flexDirection: 'column', gap: '0.95rem' }}>
-              {deals.filter(d => (d.customerCpf === customerInfo.cpf || d.client === customerInfo.name) && d.shippingStatus === 'Entregue').length === 0 ? (
+              {deals.filter(d => isCustomerDeal(d) && d.shippingStatus === 'Entregue').length === 0 ? (
                 <div className="loja-empty-card">Você ainda não tem pedidos finalizados.</div>
               ) : (
                 deals
-                  .filter(d => (d.customerCpf === customerInfo.cpf || d.client === customerInfo.name) && d.shippingStatus === 'Entregue')
+                  .filter(d => isCustomerDeal(d) && d.shippingStatus === 'Entregue')
                   .sort((a, b) => new Date(b.date) - new Date(a.date))
                   .map(deal => {
                   const hasReviewed = productReviews.some(r => r.dealId === deal.id);
