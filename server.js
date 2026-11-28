@@ -56,6 +56,21 @@ function encryptSensitive(plainText) {
   return `${iv.toString('base64')}:${authTag.toString('base64')}:${encrypted.toString('base64')}`;
 }
 
+function decryptSensitive(payload) {
+  try {
+    const parts = String(payload || '').split(':');
+    if (parts.length !== 3) return '';
+    const iv = Buffer.from(parts[0], 'base64');
+    const authTag = Buffer.from(parts[1], 'base64');
+    const encrypted = Buffer.from(parts[2], 'base64');
+    const decipher = crypto.createDecipheriv('aes-256-gcm', ENCRYPTION_KEY, iv);
+    decipher.setAuthTag(authTag);
+    return Buffer.concat([decipher.update(encrypted), decipher.final()]).toString('utf8');
+  } catch {
+    return '';
+  }
+}
+
 function hashSensitive(plainText) {
   return crypto.createHmac('sha256', ENCRYPTION_KEY).update(String(plainText)).digest('hex');
 }
@@ -191,7 +206,18 @@ app.use('/mp-api', async (req, res) => {
     }
 
     if (req.method !== 'GET' && req.method !== 'HEAD') {
-      fetchOptions.body = JSON.stringify(req.body);
+      const payload = req.body && typeof req.body === 'object' ? JSON.parse(JSON.stringify(req.body)) : req.body;
+      // Descriptografa CPF protegido em RAM apenas no servidor para envio seguro ao Mercado Pago (PIX/Cartão)
+      if (payload?.payer?.identification?.encryptedCpf) {
+        const plainCpf = decryptSensitive(payload.payer.identification.encryptedCpf);
+        const cpfDigits = plainCpf.replace(/\D/g, '');
+        if (cpfDigits.length === 11) {
+          payload.payer.identification = { type: 'CPF', number: cpfDigits };
+        } else {
+          delete payload.payer.identification;
+        }
+      }
+      fetchOptions.body = JSON.stringify(payload);
     }
 
     const response = await fetch(targetUrl, fetchOptions);

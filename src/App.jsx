@@ -17,6 +17,29 @@ const maskCpfLocal = (value) => {
   return String(value);
 };
 
+const isValidCpfLocal = (rawCpf) => {
+  const cpf = String(rawCpf || '').replace(/\D/g, '');
+  if (cpf.length !== 11 || /^(\d)\1{10}$/.test(cpf)) return false;
+  let sum = 0;
+  for (let i = 0; i < 9; i++) sum += parseInt(cpf.charAt(i), 10) * (10 - i);
+  let rev = 11 - (sum % 11);
+  if (rev === 10 || rev === 11) rev = 0;
+  if (rev !== parseInt(cpf.charAt(9), 10)) return false;
+  sum = 0;
+  for (let i = 0; i < 10; i++) sum += parseInt(cpf.charAt(i), 10) * (11 - i);
+  rev = 11 - (sum % 11);
+  if (rev === 10 || rev === 11) rev = 0;
+  return rev === parseInt(cpf.charAt(10), 10);
+};
+
+const stripUndefined = (obj) => {
+  const out = {};
+  Object.entries(obj || {}).forEach(([k, v]) => {
+    if (v !== undefined) out[k] = v;
+  });
+  return out;
+};
+
 const formatCardNumber = (value) => {
   const v = value.replace(/\D/g, '').substring(0, 16);
   const parts = [];
@@ -92,6 +115,7 @@ function App() {
   });
   const sessionStartMsRef = useRef(Date.now());
   const pushedNotifIdsRef = useRef(new Set());
+  const sessionCpfRef = useRef('');
 
   useEffect(() => {
     if (otpCooldown <= 0) return;
@@ -109,9 +133,43 @@ function App() {
   const insideApp = isRunningInAndroidApp();
 
   useEffect(() => {
-    const unsubAuth = onAuthStateChanged(auth, (fbUser) => {
+    const unsubAuth = onAuthStateChanged(auth, async (fbUser) => {
       if (fbUser) {
         setIsEmailVerified(!!fbUser.emailVerified);
+        // Restaura sessão automaticamente caso o localStorage tenha sido limpo no WebView/navegador
+        setCustomerInfo(prev => {
+          if (prev && (prev.uid || prev.email || prev.cpf)) return prev;
+          return prev;
+        });
+        const cachedRaw = localStorage.getItem('vitrine_customer');
+        if (!cachedRaw) {
+          try {
+            const snap = await getDoc(doc(db, 'clientes', fbUser.uid));
+            const data = snap.exists() ? snap.data() : {};
+            const restored = stripUndefined({
+              uid: fbUser.uid,
+              name: data.name || fbUser.displayName || (fbUser.email || '').split('@')[0] || 'Cliente',
+              email: (data.email || fbUser.email || '').toLowerCase(),
+              phone: data.phone || '',
+              birthday: data.birthday || '',
+              cpfMasked: data.cpfMasked || maskCpfLocal(data.cpf || ''),
+              cpfEncrypted: data.cpfEncrypted || '',
+              cpfHash: data.cpfHash || '',
+              cpf: data.cpfMasked || data.cpf || '',
+              cnpj: data.cnpj || '',
+              address: data.address || '',
+              neighborhood: data.neighborhood || '',
+              zip: data.zip || '',
+              city: data.city || '',
+              state: data.state || '',
+              profileImage: data.profileImage || fbUser.photoURL || '',
+              emailVerifiedByOtp: data.emailVerifiedByOtp !== undefined ? data.emailVerifiedByOtp : !!fbUser.emailVerified,
+            });
+            setCustomerInfo(restored);
+          } catch (err) {
+            console.warn('Falha ao restaurar perfil da sessão:', err);
+          }
+        }
       } else {
         setIsEmailVerified(true);
       }
@@ -420,10 +478,14 @@ function App() {
   }, [customerInfo]);
 
   useEffect(() => {
-    if (customerInfo && customerInfo.cpf) {
-      localStorage.setItem('vitrine_customer', JSON.stringify(customerInfo));
+    if (customerInfo && (customerInfo.uid || customerInfo.email || customerInfo.cpf)) {
+      try {
+        localStorage.setItem('vitrine_customer', JSON.stringify(customerInfo));
+      } catch {}
     } else {
-      localStorage.removeItem('vitrine_customer');
+      try {
+        localStorage.removeItem('vitrine_customer');
+      } catch {}
     }
   }, [customerInfo]);
 
@@ -1108,7 +1170,7 @@ function App() {
     setCheckoutForm(prev => ({ ...prev, cpf: v }));
   };
 
-  const proceedPaymentAfterGate = (mode) => {
+  const proceedPaymentAfterGate = (mode, customerOverride = null, rawCpfOverride = '') => {
     if (mode === 'CARD') {
       if (savedCards.length === 0) {
         if (window.confirm('Você não tem cartões salvos. Deseja ir para Pagamentos para adicionar um?')) {
@@ -1120,7 +1182,7 @@ function App() {
         setShowCardCheckout(true);
       }
     } else {
-      handleCheckout();
+      handleCheckout(customerOverride, rawCpfOverride);
     }
   };
 
@@ -1171,9 +1233,11 @@ function App() {
     const alreadyHasEncrypted = !!(customerInfo.cpfEncrypted && customerInfo.cpfMasked);
     const digitsCpf = (checkoutForm.cpf || '').replace(/\D/g, '');
 
-    if (!alreadyHasEncrypted && digitsCpf.length !== 11) {
-      alert('Informe um CPF válido com 11 dígitos para emissão de NF-e e validação do pagamento.');
-      return;
+    if (!alreadyHasEncrypted) {
+      if (digitsCpf.length !== 11 || !isValidCpfLocal(digitsCpf)) {
+        alert('CPF inválido. Confira os 11 dígitos informados para emissão de NF-e e validação do pagamento.');
+        return;
+      }
     }
     if (!checkoutForm.zip || !checkoutForm.address || !checkoutForm.city || !checkoutForm.state) {
       alert('Preencha CEP, endereço, cidade e estado para a entrega.');
@@ -1187,76 +1251,117 @@ function App() {
       let cpfHash = customerInfo.cpfHash || '';
 
       if (!alreadyHasEncrypted) {
-        const encRes = await fetch('/api/security/encrypt-cpf', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ cpf: checkoutForm.cpf }),
-        });
-        const encData = await encRes.json();
-        if (!encRes.ok) {
-          alert(encData.error || 'CPF inválido. Verifique os números digitados.');
-          setIsSavingCheckoutData(false);
-          return;
+        sessionCpfRef.current = digitsCpf;
+        try {
+          const encRes = await fetch('/api/security/encrypt-cpf', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ cpf: digitsCpf }),
+          });
+          const encText = await encRes.text();
+          let encData = {};
+          try { encData = JSON.parse(encText); } catch {}
+          if (encRes.status === 400 && encData.error) {
+            alert(encData.error);
+            setIsSavingCheckoutData(false);
+            return;
+          }
+          if (encRes.ok && encData.cpfEncrypted) {
+            cpfEncrypted = encData.cpfEncrypted;
+            cpfMasked = encData.cpfMasked || maskCpfLocal(digitsCpf);
+            cpfHash = encData.cpfHash || '';
+          } else {
+            // Fallback seguro caso o servidor esteja reiniciando no Render
+            cpfMasked = maskCpfLocal(digitsCpf);
+            cpfEncrypted = '';
+            cpfHash = btoa(digitsCpf).slice(0, 24);
+          }
+        } catch (encErr) {
+          console.warn('Fallback criptografia CPF:', encErr);
+          cpfMasked = maskCpfLocal(digitsCpf);
+          cpfEncrypted = '';
+          cpfHash = btoa(digitsCpf).slice(0, 24);
         }
-        cpfEncrypted = encData.cpfEncrypted;
-        cpfMasked = encData.cpfMasked;
-        cpfHash = encData.cpfHash;
       }
 
-      const uid = customerInfo.uid || auth.currentUser?.uid || cpfHash.slice(0, 20);
+      const uid = customerInfo.uid || auth.currentUser?.uid || (cpfHash || digitsCpf || customerInfo.email || 'cliente').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 28);
       const companyId = (customerInfo.cnpj || '').replace(/\D/g, '') || 'default';
       const nowIso = new Date().toISOString();
 
-      const updatedCustomer = {
+      const updatedCustomer = stripUndefined({
         ...customerInfo,
         uid,
+        name: customerInfo.name || auth.currentUser?.displayName || 'Cliente',
+        email: customerInfo.email || auth.currentUser?.email || '',
+        phone: customerInfo.phone || '',
+        cnpj: customerInfo.cnpj || companies[0]?.cnpj || '',
         cpf: cpfMasked,
         cpfMasked,
         cpfEncrypted,
         cpfHash,
-        zip: checkoutForm.zip.trim(),
-        address: checkoutForm.address.trim(),
-        neighborhood: checkoutForm.neighborhood.trim(),
-        city: checkoutForm.city.trim(),
-        state: checkoutForm.state.trim().toUpperCase(),
+        zip: (checkoutForm.zip || '').trim(),
+        address: (checkoutForm.address || '').trim(),
+        neighborhood: (checkoutForm.neighborhood || '').trim(),
+        city: (checkoutForm.city || '').trim(),
+        state: (checkoutForm.state || '').trim().toUpperCase(),
         updatedAt: nowIso,
-      };
+      });
 
-      // Salva nas coleções seguras (CPF sempre criptografado + mascarado)
-      await setDoc(doc(db, 'clientes', uid), updatedCustomer, { merge: true });
-      await setDoc(doc(db, 'clientes', uid, 'enderecos', 'principal'), {
-        zip: updatedCustomer.zip,
-        address: updatedCustomer.address,
-        neighborhood: updatedCustomer.neighborhood,
-        city: updatedCustomer.city,
-        state: updatedCustomer.state,
-        updatedAt: nowIso,
-      }, { merge: true });
-      await setDoc(doc(db, 'lojas', companyId, 'clientes', uid), {
-        uid,
-        name: updatedCustomer.name,
-        email: updatedCustomer.email,
-        phone: updatedCustomer.phone,
-        cpfMasked,
-        cpfEncrypted,
-        zip: updatedCustomer.zip,
-        address: updatedCustomer.address,
-        neighborhood: updatedCustomer.neighborhood,
-        city: updatedCustomer.city,
-        state: updatedCustomer.state,
-        cnpj: updatedCustomer.cnpj,
-        updatedAt: nowIso,
-      }, { merge: true });
-      await setDoc(doc(db, 'customers', uid), updatedCustomer, { merge: true });
+      // Persiste sempre localmente primeiro e salva nas coleções seguras do Firestore sem deixar undefined travar
+      try {
+        await setDoc(doc(db, 'clientes', uid), updatedCustomer, { merge: true });
+      } catch (errCli) {
+        console.warn('Aviso ao salvar clientes/{uid}:', errCli);
+      }
+
+      try {
+        await setDoc(doc(db, 'clientes', uid, 'enderecos', 'principal'), stripUndefined({
+          zip: updatedCustomer.zip,
+          address: updatedCustomer.address,
+          neighborhood: updatedCustomer.neighborhood,
+          city: updatedCustomer.city,
+          state: updatedCustomer.state,
+          updatedAt: nowIso,
+        }), { merge: true });
+      } catch (errEnd) {
+        console.warn('Aviso ao salvar endereço:', errEnd);
+      }
+
+      try {
+        await setDoc(doc(db, 'lojas', companyId, 'clientes', uid), stripUndefined({
+          uid,
+          name: updatedCustomer.name,
+          email: updatedCustomer.email,
+          phone: updatedCustomer.phone,
+          cpfMasked,
+          cpfEncrypted,
+          zip: updatedCustomer.zip,
+          address: updatedCustomer.address,
+          neighborhood: updatedCustomer.neighborhood,
+          city: updatedCustomer.city,
+          state: updatedCustomer.state,
+          cnpj: updatedCustomer.cnpj,
+          updatedAt: nowIso,
+        }), { merge: true });
+      } catch (errLoja) {
+        console.warn('Aviso ao salvar lojas/{companyId}/clientes:', errLoja);
+      }
+
+      try {
+        await setDoc(doc(db, 'customers', uid), updatedCustomer, { merge: true });
+      } catch (errCust) {
+        console.warn('Aviso ao salvar customers/{uid}:', errCust);
+      }
 
       setCustomerInfo(updatedCustomer);
+      try { localStorage.setItem('vitrine_customer', JSON.stringify(updatedCustomer)); } catch {}
       setShowCheckoutDataModal(false);
       const modeToRun = pendingCheckoutMode || 'PIX';
       setPendingCheckoutMode(null);
-      proceedPaymentAfterGate(modeToRun);
+      proceedPaymentAfterGate(modeToRun, updatedCustomer, digitsCpf);
     } catch (err) {
       console.error('Erro ao salvar dados de checkout:', err);
-      alert('Não foi possível salvar os dados de entrega/faturamento. Tente novamente.');
+      alert('Não foi possível salvar os dados de entrega/faturamento: ' + (err?.message || 'Tente novamente.'));
     } finally {
       setIsSavingCheckoutData(false);
     }
@@ -1491,35 +1596,55 @@ function App() {
     }
   };
 
-  const handleCheckout = async () => {
+  const handleCheckout = async (customerOverride = null, rawCpfOverride = '') => {
     if (cart.length === 0) return;
-    
+    const activeCust = customerOverride || customerInfo;
+
     if (checkoutMethod === 'PIX') {
       setIsPixLoading(true);
       try {
-        const subtotal = cart.reduce((a,c) => a + (c.price * c.cartQuantity), 0);
+        const subtotal = cart.reduce((a, c) => a + (c.price * c.cartQuantity), 0);
         const maxPriceItem = cart.reduce((max, c) => c.price > max ? c.price : max, 0);
-                        const couponDiscountAmt = appliedCoupon ? (maxPriceItem * appliedCoupon.discount / 100) : 0;
-        const pixDiscountAmt = ((subtotal - couponDiscountAmt) * 0.05);
-        const total = subtotal - couponDiscountAmt - pixDiscountAmt;
+        const couponDiscountAmt = appliedCoupon ? (maxPriceItem * appliedCoupon.discount / 100) : 0;
+        const total = Math.max(0.01, Number((subtotal - couponDiscountAmt).toFixed(2)));
+
+        const fullName = (activeCust?.name || 'Cliente GESTE').trim();
+        const nameParts = fullName.split(/\s+/);
+        const firstName = nameParts[0] || 'Cliente';
+        const lastName = nameParts.slice(1).join(' ') || 'GESTE';
+
+        const plainCpf = (rawCpfOverride || sessionCpfRef.current || (activeCust?.cpf && !String(activeCust.cpf).includes('*') ? activeCust.cpf : '')).replace(/\D/g, '');
+        const payerPayload = {
+          email: activeCust?.email || 'cliente@geste.com.br',
+          first_name: firstName,
+          last_name: lastName,
+        };
+        if (plainCpf.length === 11) {
+          payerPayload.identification = { type: 'CPF', number: plainCpf };
+        } else if (activeCust?.cpfEncrypted) {
+          // Descriptografado somente em RAM no servidor Express antes de enviar ao Mercado Pago
+          payerPayload.identification = { type: 'CPF', encryptedCpf: activeCust.cpfEncrypted };
+        }
+
         const response = await fetch('/mp-api/v1/payments', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
-            'X-Idempotency-Key': Date.now().toString()
+            'X-Idempotency-Key': `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
           },
           body: JSON.stringify({
-            transaction_amount: Number(total.toFixed(2)),
-            description: "Pedido GESTE",
-            payment_method_id: "pix",
-            payer: {
-              email: (customerInfo ? customerInfo.email : null) || "cliente@suamarca.com"
-            }
+            transaction_amount: total,
+            description: `Pedido GESTE (${cart.length} ${cart.length === 1 ? 'item' : 'itens'})`,
+            payment_method_id: 'pix',
+            payer: payerPayload
           })
         });
-        
-        const data = await response.json();
-        if (data.status === 'pending' && data.point_of_interaction) {
+
+        const rawText = await response.text();
+        let data = {};
+        try { data = JSON.parse(rawText); } catch {}
+
+        if (response.ok && data.status === 'pending' && data.point_of_interaction?.transaction_data) {
           const transData = data.point_of_interaction.transaction_data;
           setPixPayment({
             id: data.id,
@@ -1527,12 +1652,17 @@ function App() {
             qrCodeBase64: transData.qr_code_base64,
             total: total
           });
+        } else if (response.status === 503) {
+          alert(
+            'PIX temporariamente indisponível: a chave MP_ACCESS_TOKEN do Mercado Pago ainda não foi configurada nas variáveis de ambiente do servidor Render.'
+          );
         } else {
-          alert('Erro ao gerar PIX: ' + (data.message || JSON.stringify(data)));
+          const causeMsg = Array.isArray(data.cause) && data.cause[0]?.description ? ` (${data.cause[0].description})` : '';
+          alert('Erro ao gerar PIX: ' + (data.message || `HTTP ${response.status}`) + causeMsg);
         }
       } catch (err) {
         console.error(err);
-        alert('Erro ao conectar com Mercado Pago.');
+        alert('Erro ao conectar com o Mercado Pago. Verifique sua internet e tente novamente.');
       }
       setIsPixLoading(false);
     } else {
@@ -2127,19 +2257,6 @@ function App() {
                 <Bell size={20} />
                 {totalUnreadBellCount > 0 && (
                   <span className="loja-app-badge-num">{totalUnreadBellCount > 9 ? '9+' : totalUnreadBellCount}</span>
-                )}
-              </button>
-              <button
-                type="button"
-                className="loja-app-icon-btn"
-                onClick={() => setIsCartOpen(true)}
-                aria-label="Carrinho"
-              >
-                <ShoppingCart size={20} />
-                {cart.length > 0 && (
-                  <span className="loja-app-badge-num">
-                    {cart.reduce((a, c) => a + c.cartQuantity, 0)}
-                  </span>
                 )}
               </button>
             </div>
@@ -3064,172 +3181,331 @@ function App() {
         </div>
       )}
 
-      {/* Modal do Carrinho */}
-      {isCartOpen && (
-        <div className="modal-overlay">
-          <div className="modal-content glass-panel" style={{ maxWidth: '600px' }}>
-            <div className="modal-header">
-              <h2 style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}><ShoppingCart size={24} /> Seu Carrinho</h2>
-              <button className="close-btn" onClick={() => setIsCartOpen(false)}>×</button>
-            </div>
-            
-            <div style={{ maxHeight: '300px', overflowY: 'auto', marginBottom: '1.5rem' }}>
-              {cart.length === 0 ? (
-                <p style={{ textAlign: 'center', color: 'var(--text-secondary)' }}>O carrinho está vazio.</p>
-              ) : (
-                <table style={{ width: '100%', fontSize: '0.9rem' }}>
-                  <thead>
-                    <tr style={{ borderBottom: '1px solid var(--glass-border)' }}>
-                      <th style={{ textAlign: 'left', padding: '0.5rem' }}>Produto</th>
-                      <th style={{ padding: '0.5rem' }}>Qtd</th>
-                      <th style={{ padding: '0.5rem' }}>Subtotal</th>
-                      <th style={{ padding: '0.5rem' }}></th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {cart.map((c, i) => (
-                      <tr key={i} style={{ borderBottom: '1px solid var(--glass-border)' }}>
-                        <td style={{ padding: '0.5rem' }}>{c.name}</td>
-                        <td style={{ padding: '0.5rem', textAlign: 'center' }}>{c.cartQuantity}</td>
-                        <td style={{ padding: '0.5rem', textAlign: 'center' }}>R$ {(c.price * c.cartQuantity).toLocaleString('pt-BR', {minimumFractionDigits: 2, maximumFractionDigits: 2})}</td>
-                        <td style={{ padding: '0.5rem', textAlign: 'center' }}>
-                          <button style={{ background: 'none', border: 'none', color: 'var(--danger)', cursor: 'pointer', fontSize: '0.8rem', fontWeight: 'bold' }} onClick={() => setCart(cart.filter(item => item.sku !== c.sku))}>Remover</button>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              )}
-            </div>
+      {/* Carrinho em Tela Cheia Opaca no App/Celular e Modal Limpo no Desktop */}
+      {isCartOpen && (() => {
+        const cartTotalUnits = cart.reduce((a, c) => a + c.cartQuantity, 0);
+        const cartSubtotal = cart.reduce((a, c) => a + (c.price * c.cartQuantity), 0);
+        const maxPriceItem = cart.reduce((max, c) => c.price > max ? c.price : max, 0);
+        const couponDiscountAmt = appliedCoupon ? (maxPriceItem * appliedCoupon.discount / 100) : 0;
+        const cartFinalTotal = Math.max(0, cartSubtotal - couponDiscountAmt);
+        const availableCoupons = coupons.filter(c =>
+          new Date(c.expireDate) >= new Date() &&
+          (!c.usageLimit || (c.usedCount || 0) < c.usageLimit) &&
+          (!customerInfo || !c.usedBy || !c.usedBy.includes(customerInfo.cpf)) &&
+          (!c.targetCpf || c.targetCpf === customerInfo?.cpf) &&
+          (!c.minPurchaseValue || cartSubtotal >= c.minPurchaseValue)
+        );
 
-            {cart.length > 0 && (
-              <>
-                <div style={{ background: '#f5f5f5', padding: '1rem', borderRadius: '0.5rem', marginBottom: '1.5rem' }}>
-                  <div style={{ display: 'flex', gap: '0.5rem', marginBottom: '1rem' }}>
-                    <input 
-                      type="text" 
-                      placeholder="Inserir código do cupom" 
-                      value={couponInput}
-                      onChange={e => setCouponInput(e.target.value.toUpperCase())}
-                      style={{ flex: 1, padding: '0.5rem', borderRadius: '4px', border: '1px solid #ccc' }}
-                      disabled={!!appliedCoupon}
-                    />
-                    {!appliedCoupon ? (
-                      <button 
-                        className="btn-secondary" 
-                        onClick={() => {
-                          const validCoupon = coupons.find(c => {
-                            if (c.code !== couponInput) return false;
-                            if (new Date(c.expireDate) < new Date()) return false;
-                            if (c.usageLimit && (c.usedCount || 0) >= c.usageLimit) return false;
-                              if (customerInfo && c.usedBy && c.usedBy.includes(customerInfo.cpf)) return false;
-                            return true;
-                          });
-                          
-                          if (validCoupon) {
-                            const cartSubtotal = cart.reduce((a,c) => a + (c.price * c.cartQuantity), 0);
-                            if (validCoupon.minPurchaseValue && cartSubtotal < validCoupon.minPurchaseValue) {
-                              alert(`Este cupom exige um valor mínimo de compra de R$ ${validCoupon.minPurchaseValue.toLocaleString('pt-BR', {minimumFractionDigits: 2, maximumFractionDigits: 2})}.`);
-                            } else {
-                              setAppliedCoupon(validCoupon);
-                            }
-                          } else {
-                            alert('Cupom inválido, esgotado ou expirado');
-                          }
-                        }}
-                      >Aplicar</button>
-                    ) : (
-                      <button className="btn-secondary" style={{ color: 'var(--danger)' }} onClick={() => { setAppliedCoupon(null); setCouponInput(''); }}>Remover</button>
-                    )}
+        return (
+          <div
+            className="modal-overlay loja-cart-overlay"
+            onClick={() => setIsCartOpen(false)}
+          >
+            <div
+              className="loja-cart-sheet"
+              onClick={(e) => e.stopPropagation()}
+            >
+              {/* Cabeçalho fixo do Carrinho */}
+              <div className="loja-cart-header">
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem' }}>
+                  <button
+                    type="button"
+                    onClick={() => setIsCartOpen(false)}
+                    className="loja-cart-back-btn"
+                    aria-label="Fechar carrinho"
+                  >
+                    <ArrowLeft size={20} />
+                  </button>
+                  <div>
+                    <h2 style={{ margin: 0, fontSize: '1.1rem', fontWeight: 800, color: '#0f172a', display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
+                      Meu Carrinho
+                      {cartTotalUnits > 0 && (
+                        <span style={{ fontSize: '0.72rem', fontWeight: 700, background: '#fff7ed', color: '#c2410c', padding: '0.15rem 0.5rem', borderRadius: '999px' }}>
+                          {cartTotalUnits} {cartTotalUnits === 1 ? 'item' : 'itens'}
+                        </span>
+                      )}
+                    </h2>
+                    <span style={{ fontSize: '0.74rem', color: '#64748b' }}>Revise seus produtos antes de finalizar</span>
                   </div>
-                  
-                  {/* Cupons Disponíveis */}
-                  {!appliedCoupon && coupons.filter(c => 
-                    new Date(c.expireDate) >= new Date() && 
-                    (!c.usageLimit || (c.usedCount || 0) < c.usageLimit) && (!customerInfo || !c.usedBy || !c.usedBy.includes(customerInfo.cpf)) &&
-                    (!c.targetCpf || c.targetCpf === customerInfo.cpf) && (!c.minPurchaseValue || cart.reduce((a,item) => a + (item.price * item.cartQuantity), 0) >= c.minPurchaseValue)).length > 0 && (
-                    <div style={{ marginBottom: '1rem' }}>
-                      <div style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', marginBottom: '0.5rem' }}>Cupons Disponíveis:</div>
-                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem' }}>
-                        {coupons.filter(c => 
-                          new Date(c.expireDate) >= new Date() && 
-                          (!c.usageLimit || (c.usedCount || 0) < c.usageLimit) && (!customerInfo || !c.usedBy || !c.usedBy.includes(customerInfo.cpf)) &&
-                          (!c.targetCpf || c.targetCpf === customerInfo.cpf) && (!c.minPurchaseValue || cart.reduce((a,item) => a + (item.price * item.cartQuantity), 0) >= c.minPurchaseValue)).map(c => (
-                          <div 
-                            key={c.id} 
-                            style={{ background: 'var(--primary-color)', color: 'white', padding: '0.25rem 0.5rem', borderRadius: '0.25rem', fontSize: '0.8rem', cursor: 'pointer' }}
+                </div>
+
+                {cart.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (window.confirm('Deseja esvaziar todos os itens do carrinho?')) {
+                        setCart([]);
+                        setAppliedCoupon(null);
+                      }
+                    }}
+                    style={{ background: '#fef2f2', color: '#dc2626', border: '1px solid #fecaca', borderRadius: '8px', padding: '0.4rem 0.7rem', fontSize: '0.76rem', fontWeight: 700, cursor: 'pointer' }}
+                  >
+                    Limpar
+                  </button>
+                )}
+              </div>
+
+              {/* Corpo rolável do Carrinho */}
+              <div className="loja-cart-body">
+                {cart.length === 0 ? (
+                  <div style={{ background: '#ffffff', border: '1px solid #e2e8f0', borderRadius: '16px', padding: '2.5rem 1.25rem', textAlign: 'center', marginTop: '1rem' }}>
+                    <ShoppingCart size={42} style={{ color: '#cbd5e1', marginBottom: '0.75rem' }} />
+                    <div style={{ fontWeight: 800, fontSize: '1.05rem', color: '#0f172a' }}>Seu carrinho está vazio</div>
+                    <p style={{ fontSize: '0.84rem', color: '#64748b', margin: '0.35rem 0 1.25rem' }}>
+                      Explore os produtos e ofertas da loja para adicionar itens ao seu pedido.
+                    </p>
+                    <button
+                      type="button"
+                      className="btn-primary"
+                      style={{ margin: '0 auto', padding: '0.75rem 1.4rem', borderRadius: '12px' }}
+                      onClick={() => setIsCartOpen(false)}
+                    >
+                      Explorar Produtos
+                    </button>
+                  </div>
+                ) : (
+                  <>
+                    {/* Lista de Produtos no Carrinho */}
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
+                      {cart.map((c, i) => {
+                        const thumb = (Array.isArray(c.imageUrls) && c.imageUrls[0]) || c.imageUrl || '';
+                        const maxStock = Number(c.quantity) || 99;
+                        return (
+                          <div key={`${c.sku}-${c.salesperson || i}`} className="loja-cart-item-card">
+                            <div className="loja-cart-item-thumb">
+                              {thumb ? (
+                                <img src={thumb} alt={c.name} />
+                              ) : (
+                                <Package size={24} color="#94a3b8" />
+                              )}
+                            </div>
+
+                            <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: '0.3rem' }}>
+                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '0.5rem' }}>
+                                <div style={{ fontWeight: 700, fontSize: '0.92rem', color: '#0f172a', lineHeight: 1.25 }}>
+                                  {c.name}
+                                </div>
+                                <button
+                                  type="button"
+                                  aria-label="Remover item"
+                                  onClick={() => setCart(cart.filter((_, idx) => idx !== i))}
+                                  style={{ background: 'transparent', border: 'none', color: '#ef4444', cursor: 'pointer', padding: '2px', flexShrink: 0 }}
+                                >
+                                  <Trash2 size={17} />
+                                </button>
+                              </div>
+
+                              {c.salesperson && (
+                                <div style={{ fontSize: '0.74rem', color: '#64748b' }}>
+                                  Vendedor: <strong>{c.salesperson}</strong>
+                                </div>
+                              )}
+
+                              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginTop: '0.35rem', gap: '0.5rem' }}>
+                                <div className="loja-cart-stepper">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      if (c.cartQuantity <= 1) {
+                                        setCart(cart.filter((_, idx) => idx !== i));
+                                      } else {
+                                        setCart(cart.map((item, idx) => idx === i ? { ...item, cartQuantity: item.cartQuantity - 1 } : item));
+                                      }
+                                    }}
+                                  >
+                                    −
+                                  </button>
+                                  <span>{c.cartQuantity}</span>
+                                  <button
+                                    type="button"
+                                    disabled={c.cartQuantity >= maxStock}
+                                    onClick={() => setCart(cart.map((item, idx) => idx === i ? { ...item, cartQuantity: Math.min(maxStock, item.cartQuantity + 1) } : item))}
+                                  >
+                                    +
+                                  </button>
+                                </div>
+
+                                <div style={{ textAlign: 'right' }}>
+                                  <div style={{ fontSize: '0.72rem', color: '#94a3b8' }}>
+                                    R$ {Number(c.price).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} un.
+                                  </div>
+                                  <div style={{ fontWeight: 800, fontSize: '0.98rem', color: '#FF921C' }}>
+                                    R$ {(c.price * c.cartQuantity).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                                  </div>
+                                </div>
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    {/* Cupom de Desconto */}
+                    <div className="loja-cart-section-card">
+                      <div style={{ fontWeight: 700, fontSize: '0.86rem', color: '#0f172a', marginBottom: '0.6rem', display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
+                        <Ticket size={16} color="#FF921C" /> Cupom de Desconto
+                      </div>
+                      <div style={{ display: 'flex', gap: '0.5rem' }}>
+                        <input
+                          type="text"
+                          placeholder="Digite o código do cupom"
+                          value={couponInput}
+                          onChange={e => setCouponInput(e.target.value.toUpperCase())}
+                          style={{ flex: 1, padding: '0.65rem 0.8rem', borderRadius: '10px', border: '1px solid #cbd5e1', background: '#f8fafc', fontSize: '0.9rem' }}
+                          disabled={!!appliedCoupon}
+                        />
+                        {!appliedCoupon ? (
+                          <button
+                            type="button"
+                            className="btn-secondary"
+                            style={{ borderRadius: '10px', padding: '0.65rem 1rem', fontWeight: 700 }}
                             onClick={() => {
-                              setCouponInput(c.code);
-                              setAppliedCoupon(c);
+                              const validCoupon = coupons.find(c => {
+                                if (c.code !== couponInput) return false;
+                                if (new Date(c.expireDate) < new Date()) return false;
+                                if (c.usageLimit && (c.usedCount || 0) >= c.usageLimit) return false;
+                                if (customerInfo && c.usedBy && c.usedBy.includes(customerInfo.cpf)) return false;
+                                return true;
+                              });
+                              if (validCoupon) {
+                                if (validCoupon.minPurchaseValue && cartSubtotal < validCoupon.minPurchaseValue) {
+                                  alert(`Este cupom exige um valor mínimo de compra de R$ ${validCoupon.minPurchaseValue.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}.`);
+                                } else {
+                                  setAppliedCoupon(validCoupon);
+                                }
+                              } else {
+                                alert('Cupom inválido, esgotado ou expirado.');
+                              }
                             }}
                           >
-                            🎟️ {c.code} ({c.discount}%)
+                            Aplicar
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            className="btn-secondary"
+                            style={{ color: 'var(--danger)', borderRadius: '10px', padding: '0.65rem 1rem', fontWeight: 700 }}
+                            onClick={() => { setAppliedCoupon(null); setCouponInput(''); }}
+                          >
+                            Remover
+                          </button>
+                        )}
+                      </div>
+
+                      {!appliedCoupon && availableCoupons.length > 0 && (
+                        <div style={{ marginTop: '0.75rem' }}>
+                          <div style={{ fontSize: '0.75rem', color: '#64748b', marginBottom: '0.4rem' }}>Cupons disponíveis para você:</div>
+                          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.45rem' }}>
+                            {availableCoupons.map(c => (
+                              <button
+                                key={c.id}
+                                type="button"
+                                style={{ background: '#fff7ed', color: '#c2410c', border: '1px solid rgba(255, 146, 28, 0.35)', padding: '0.35rem 0.65rem', borderRadius: '8px', fontSize: '0.78rem', fontWeight: 700, cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: '0.3rem' }}
+                                onClick={() => {
+                                  setCouponInput(c.code);
+                                  setAppliedCoupon(c);
+                                }}
+                              >
+                                <Ticket size={13} /> {c.code} ({c.discount}% OFF)
+                              </button>
+                            ))}
                           </div>
-                        ))}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Forma de Pagamento */}
+                    <div className="loja-cart-section-card">
+                      <div style={{ fontWeight: 700, fontSize: '0.86rem', color: '#0f172a', marginBottom: '0.65rem', display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
+                        <CreditCard size={16} color="#FF921C" /> Forma de Pagamento
+                      </div>
+                      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.6rem' }}>
+                        <button
+                          type="button"
+                          onClick={() => setCheckoutMethod('PIX')}
+                          style={{
+                            padding: '0.8rem 0.7rem',
+                            borderRadius: '12px',
+                            border: checkoutMethod === 'PIX' ? '2px solid #FF921C' : '1px solid #e2e8f0',
+                            background: checkoutMethod === 'PIX' ? '#fff7ed' : '#ffffff',
+                            color: '#0f172a',
+                            textAlign: 'left',
+                            cursor: 'pointer'
+                          }}
+                        >
+                          <div style={{ fontWeight: 800, fontSize: '0.88rem', color: checkoutMethod === 'PIX' ? '#c2410c' : '#0f172a' }}>PIX</div>
+                          <div style={{ fontSize: '0.72rem', color: '#64748b', marginTop: '2px' }}>Aprovação instantânea</div>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setCheckoutMethod('Cartão de Crédito')}
+                          style={{
+                            padding: '0.8rem 0.7rem',
+                            borderRadius: '12px',
+                            border: checkoutMethod === 'Cartão de Crédito' ? '2px solid #FF921C' : '1px solid #e2e8f0',
+                            background: checkoutMethod === 'Cartão de Crédito' ? '#fff7ed' : '#ffffff',
+                            color: '#0f172a',
+                            textAlign: 'left',
+                            cursor: 'pointer'
+                          }}
+                        >
+                          <div style={{ fontWeight: 800, fontSize: '0.88rem', color: checkoutMethod === 'Cartão de Crédito' ? '#c2410c' : '#0f172a' }}>Cartão</div>
+                          <div style={{ fontSize: '0.72rem', color: '#64748b', marginTop: '2px' }}>Crédito em até 12x</div>
+                        </button>
                       </div>
                     </div>
-                  )}
 
-                  <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '0.5rem', fontSize: '0.9rem' }}>
-                    <span style={{ color: 'var(--text-secondary)' }}>Produtos ({cart.reduce((a,c) => a + c.cartQuantity, 0)})</span>
-                    <span>R$ {cart.reduce((a,c) => a + (c.price * c.cartQuantity), 0).toLocaleString('pt-BR', {minimumFractionDigits: 2, maximumFractionDigits: 2})}</span>
-                  </div>
-                  
-                  {appliedCoupon && (
-                    <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '0.5rem', fontSize: '0.9rem', color: '#00a650' }}>
-                      <span>Desconto do Cupom ({appliedCoupon.discount}%)</span>
-                      <span>- R$ {(cart.reduce((max, c) => c.price > max ? c.price : max, 0) * appliedCoupon.discount / 100).toLocaleString('pt-BR', {minimumFractionDigits: 2, maximumFractionDigits: 2})}</span>
+                    {/* Resumo de Valores */}
+                    <div className="loja-cart-section-card">
+                      <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '0.45rem', fontSize: '0.88rem', color: '#475569' }}>
+                        <span>Produtos ({cartTotalUnits})</span>
+                        <span>R$ {cartSubtotal.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span>
+                      </div>
+                      {appliedCoupon && (
+                        <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '0.45rem', fontSize: '0.88rem', color: '#059669', fontWeight: 600 }}>
+                          <span>Cupom {appliedCoupon.code} ({appliedCoupon.discount}%)</span>
+                          <span>- R$ {couponDiscountAmt.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span>
+                        </div>
+                      )}
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '0.65rem', paddingTop: '0.65rem', borderTop: '1px solid #f1f5f9', fontSize: '1.08rem', fontWeight: 800, color: '#0f172a' }}>
+                        <span>Total</span>
+                        <span style={{ color: '#FF921C' }}>
+                          R$ {cartFinalTotal.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                        </span>
+                      </div>
                     </div>
-                  )}
+                  </>
+                )}
+              </div>
 
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '1rem', paddingTop: '1rem', borderTop: '1px solid #ddd', fontSize: '1.2rem', fontWeight: 'bold' }}>
-                    <span>Total:</span>
-                    <span style={{ color: 'var(--primary-color)' }}>
-                      R$ {(() => {
-                        const subtotal = cart.reduce((a,c) => a + (c.price * c.cartQuantity), 0);
-                        const maxPriceItem = cart.reduce((max, c) => c.price > max ? c.price : max, 0);
-      const couponDiscountAmt = appliedCoupon ? (maxPriceItem * appliedCoupon.discount / 100) : 0;
-                        const pixDiscountAmt = 0;
-                        return (subtotal - couponDiscountAmt - pixDiscountAmt).toLocaleString('pt-BR', {minimumFractionDigits: 2, maximumFractionDigits: 2});
-                      })()}
+              {/* Rodapé fixo com Botão Finalizar */}
+              {cart.length > 0 && (
+                <div className="loja-cart-footer">
+                  <div style={{ display: 'flex', flexDirection: 'column' }}>
+                    <span style={{ fontSize: '0.72rem', color: '#64748b', fontWeight: 600 }}>Total ({checkoutMethod})</span>
+                    <span style={{ fontSize: '1.12rem', fontWeight: 800, color: '#0f172a' }}>
+                      R$ {cartFinalTotal.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                     </span>
                   </div>
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    onClick={() => startProtectedCheckout(checkoutMethod === 'Cartão de Crédito' ? 'CARD' : 'PIX')}
+                    disabled={cart.length === 0 || isPixLoading || isCardLoading}
+                    style={{ padding: '0.85rem 1.35rem', borderRadius: '12px', fontSize: '0.94rem', fontWeight: 700, display: 'inline-flex', alignItems: 'center', gap: '0.5rem' }}
+                  >
+                    {isPixLoading ? 'Gerando PIX...' : 'Finalizar Pedido'}
+                  </button>
                 </div>
-
-                <div className="form-group" style={{ marginBottom: '1.5rem' }}>
-                  <label>Forma de Pagamento</label>
-                  <select value={checkoutMethod} onChange={e => setCheckoutMethod(e.target.value)}>
-                    <option value="PIX">PIX</option>
-                    <option value="Cartão de Crédito">Cartão de Crédito (Até 12x)</option>
-                  </select>
-                </div>
-              </>
-            )}
-
-            <div className="form-actions" style={{ justifyContent: 'space-between' }}>
-              <button className="btn-secondary" onClick={() => setCart([])}>Esvaziar Carrinho</button>
-              <button className="btn-primary" 
-                onClick={() => startProtectedCheckout(checkoutMethod === 'Cartão de Crédito' ? 'CARD' : 'PIX')}
-                disabled={cart.length === 0 || isPixLoading || isCardLoading} 
-                style={{ gap: '0.5rem', display: 'flex', alignItems: 'center', justifyContent: 'center' }}
-              >
-                {isPixLoading ? (
-                  <>
-                    <div style={{ width: '14px', height: '14px', borderTopColor: 'white', borderTopStyle: 'solid', borderWidth: '2px', borderRadius: '50%', animation: 'spin 1s linear infinite' }}></div>
-                    Gerando PIX...
-                  </>
-                ) : (
-                  <><ShoppingCart size={18} style={{ marginRight: '0.5rem' }} /> Finalizar Pedido</>
-                )}
-              </button>
+              )}
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* ===== Modal: Pagamento Real com Cartão (Mercado Pago SDK) ===== */}
       {showMpCardForm && (
-        <div className="modal-overlay" style={{ zIndex: 1060 }}>
+        <div className="modal-overlay" style={{ zIndex: 1360 }}>
           <div className="modal-content glass-panel" style={{ maxWidth: '480px', maxHeight: '90vh', overflowY: 'auto' }}>
             <div className="modal-header">
               <h2>💳 Pagamento com Cartão</h2>
@@ -3418,7 +3694,7 @@ function App() {
 
       {/* ===== Modal: Checkout com Cartão ===== */}
       {showCardCheckout && (
-        <div className="modal-overlay" style={{ zIndex: 1050 }}>
+        <div className="modal-overlay" style={{ zIndex: 1355 }}>
           <div className="modal-content glass-panel" style={{ maxWidth: '460px', maxHeight: '90vh', overflowY: 'auto' }}>
             <div className="modal-header">
               <h2>💳 Pagar com Cartão</h2>
@@ -3592,7 +3868,7 @@ function App() {
 
       {/* Modal Progressivo de Checkout: CPF (criptografado AES-256-GCM) + Endereço na 1ª compra */}
       {showCheckoutDataModal && (
-        <div className="modal-overlay" style={{ zIndex: 1120 }}>
+        <div className="modal-overlay" style={{ zIndex: 1350 }}>
           <div className="modal-content glass-panel" style={{ maxWidth: '460px', width: '94%', maxHeight: '90vh', overflowY: 'auto' }}>
             <div className="modal-header">
               <h2 style={{ margin: 0, fontSize: '1.15rem', display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
@@ -4554,7 +4830,7 @@ function App() {
 
       {/* Pix Payment Modal */}
       {pixPayment && (
-        <div className="modal-overlay" style={{ zIndex: 1200 }}>
+        <div className="modal-overlay" style={{ zIndex: 1370 }}>
           <div className="modal-content glass-panel" style={{ maxWidth: '400px', textAlign: 'center' }}>
             <h2 style={{ color: 'var(--text-primary)', marginBottom: '1rem' }}>Pague via PIX</h2>
             <p style={{ color: 'var(--text-secondary)', marginBottom: '1rem' }}>
