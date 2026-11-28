@@ -123,6 +123,8 @@ function App() {
   // Sistema de Notificações (Celular + Central dentro do App)
   const [storeNotifications, setStoreNotifications] = useState([]);
   const [showNotificationsModal, setShowNotificationsModal] = useState(false);
+  const [notifFilterTab, setNotifFilterTab] = useState('todas'); // 'todas' | 'mensagens' | 'pedidos' | 'promocoes'
+  const [liveReplyToast, setLiveReplyToast] = useState(null); // { dealId, sender, text }
   const [notificationsEnabled, setNotificationsEnabled] = useState(() => {
     try {
       if (typeof window !== 'undefined' && window.GesteAndroid?.isNotificationsEnabled) {
@@ -319,18 +321,65 @@ function App() {
     return false;
   };
 
-  const unreadDealsCount = deals.filter(d => {
-    const isMyDeal = isCustomerDeal(d);
-    if (isMyDeal && d.messages && d.messages.length > 0) {
-      return d.messages[d.messages.length - 1].role === 'admin' && !d.clientRead;
-    }
-    return false;
-  }).length;
+  const unreadSellerReplyDeals = deals.filter(d => {
+    if (!isCustomerDeal(d) || !Array.isArray(d.messages) || d.messages.length === 0) return false;
+    const lastNonSystem = [...d.messages].reverse().find(m => m.role !== 'system');
+    return lastNonSystem?.role === 'admin' && !d.clientRead;
+  });
+
+  const sellerReplyHistoryDeals = deals
+    .filter(d => isCustomerDeal(d) && Array.isArray(d.messages) && d.messages.some(m => m.role === 'admin'))
+    .sort((a, b) => {
+      const aLast = [...a.messages].reverse().find(m => m.role === 'admin');
+      const bLast = [...b.messages].reverse().find(m => m.role === 'admin');
+      return new Date(bLast?.date || b.date || 0).getTime() - new Date(aLast?.date || a.date || 0).getTime();
+    });
+
+  const unreadDealsCount = unreadSellerReplyDeals.length;
 
   const hasNfeNotification = customerInfo ? deals.some(d => isCustomerDeal(d) && d.nfeNotification) : false;
 
   const unreadStoreNotifsCount = storeNotifications.filter(n => (Number(n.createdAtMs) || 0) > lastNotifReadMs).length;
-  const totalUnreadBellCount = unreadStoreNotifsCount + (hasNfeNotification ? 1 : 0);
+  const totalUnreadBellCount = unreadStoreNotifsCount + unreadSellerReplyDeals.length + (hasNfeNotification ? 1 : 0);
+
+  // Dispara notificação no celular/navegador + toast ao vivo quando o vendedor responde o cliente
+  useEffect(() => {
+    if (!customerInfo || unreadSellerReplyDeals.length === 0) return;
+    unreadSellerReplyDeals.forEach((deal) => {
+      const lastAdminMsg = [...(deal.messages || [])].reverse().find(m => m.role === 'admin');
+      if (!lastAdminMsg) return;
+      const msgTime = new Date(lastAdminMsg.date || 0).getTime();
+      const notifId = `seller-reply-${deal.id}-${lastAdminMsg.date}`;
+      if (msgTime > sessionStartMsRef.current && !pushedNotifIdsRef.current.has(notifId)) {
+        triggerDeviceNotification({
+          id: notifId,
+          title: `Nova resposta de ${lastAdminMsg.sender || 'Vendedor'}`,
+          body: lastAdminMsg.text || 'Você recebeu uma nova mensagem no seu atendimento.',
+          type: 'message'
+        });
+        setLiveReplyToast({
+          dealId: deal.id,
+          sender: lastAdminMsg.sender || 'Vendedor',
+          text: lastAdminMsg.text || 'Nova mensagem no atendimento'
+        });
+      }
+    });
+  }, [deals, customerInfo?.uid, notificationsEnabled]);
+
+  useEffect(() => {
+    if (!liveReplyToast) return;
+    const t = setTimeout(() => setLiveReplyToast(null), 7000);
+    return () => clearTimeout(t);
+  }, [liveReplyToast]);
+
+  const handleOpenDealChatFromNotif = async (dealId) => {
+    setShowNotificationsModal(false);
+    setLiveReplyToast(null);
+    setInternalChat({ dealId, msg: '' });
+    try {
+      await updateDoc(doc(db, 'deals', dealId), { clientRead: true });
+    } catch {}
+  };
 
   const triggerDeviceNotification = (notif) => {
     if (!notif || !notificationsEnabled) return;
@@ -2205,32 +2254,38 @@ function App() {
 
   const handleSendInternalMessage = async (e) => {
     e.preventDefault();
-    if (!internalChat || !internalChat.msg.trim()) return;
+    if (!internalChat || (!internalChat.msg.trim() && !chatAttachment)) return;
 
     try {
       const dealRef = doc(db, 'deals', internalChat.dealId);
       const deal = deals.find(d => d.id === internalChat.dealId);
       const currentMessages = deal?.messages || [];
-      
-      const newMessages = [...currentMessages, {
-        sender: customerInfo.name,
-        role: 'client',
-        text: internalChat.msg,
-        attachment: chatAttachment,
-        date: new Date().toISOString()
-      }];
+      const nowIso = new Date().toISOString();
 
+      const newMessages = [...currentMessages];
       if (currentMessages.length === 0) {
         newMessages.push({
           sender: 'Sistema',
           role: 'system',
-          text: `Abertura do protocolo #${deal.id.slice(-6)} registrada. Você está na fila de atendimento e em breve o(a) atendente ${deal.salesperson || 'atribuído(a)'} irá responder.`,
-          date: new Date(Date.now() + 1000).toISOString()
+          text: `Atendimento do protocolo #${(deal?.id || internalChat.dealId).slice(-6)} iniciado com ${deal?.salesperson || 'a loja'}.`,
+          date: new Date(Date.now() - 500).toISOString()
         });
       }
+      newMessages.push({
+        sender: customerInfo.name,
+        role: 'client',
+        text: internalChat.msg.trim() || '(Anexo enviado)',
+        attachment: chatAttachment || null,
+        date: nowIso
+      });
 
       await updateDoc(dealRef, {
-        messages: newMessages
+        messages: newMessages,
+        chatViewedByAdmin: false,
+        lastClientMessageAt: nowIso,
+        lastMessagePreview: (internalChat.msg.trim() || 'Anexo enviado').slice(0, 120),
+        lastMessageSender: customerInfo.name || 'Cliente',
+        clientRead: true
       });
       setInternalChat(prev => ({ ...prev, msg: '' }));
       setChatAttachment(null);
@@ -5151,75 +5206,133 @@ function App() {
         </div>
       )}
 
-      {/* Internal Chat Modal (Vitrine) */}
-      {internalChat && (
-        <div className="modal-overlay" style={{ zIndex: 1100 }}>
-          <div className="modal-content glass-panel" style={{ width: '400px', maxWidth: '90%', display: 'flex', flexDirection: 'column', height: '600px' }}>
-            <div className="modal-header">
-              <h2>Chat do Pedido (#{internalChat.dealId.slice(-6)})</h2>
-              <button className="close-btn" onClick={() => setInternalChat(null)}>×</button>
-            </div>
-            
-            <div style={{ flex: 1, overflowY: 'auto', background: '#f5f5f5', padding: '1rem', borderRadius: '0.5rem', display: 'flex', flexDirection: 'column', gap: '0.75rem', marginBottom: '1rem' }}>
-              {(() => {
-                const deal = deals.find(d => d.id === internalChat.dealId);
-                const messages = deal?.messages || [];
-                if (messages.length === 0) return <div style={{ textAlign: 'center', color: '#999', marginTop: '2rem' }}>Nenhuma mensagem ainda.</div>;
-                
-                return messages.map((m, i) => {
-                  const isClient = m.role === 'client';
-                  return (
-                    <div key={i} style={{ display: 'flex', flexDirection: 'column', alignItems: isClient ? 'flex-end' : 'flex-start' }}>
-                      <div style={{ 
-                        background: isClient ? '#dcf8c6' : '#fff', 
-                        padding: '0.75rem', 
-                        borderRadius: '0.5rem', 
-                        maxWidth: '85%',
-                        boxShadow: '0 1px 2px rgba(0,0,0,0.1)'
-                      }}>
-                        <div style={{ fontSize: '0.75rem', fontWeight: 'bold', color: isClient ? '#00a650' : '#333', marginBottom: '0.25rem' }}>
-                          {m.sender} {isClient ? '(Você)' : '(Vendedor)'}
-                        </div>
-                        <div style={{ fontSize: '0.9rem', color: '#333', wordBreak: 'break-word' }}>
-                          {m.text}
-                        </div>
-                        {m.attachment && <div style={{ marginTop: '0.5rem' }}><img src={m.attachment} alt="Anexo" style={{ maxWidth: '100%', borderRadius: '4px', maxHeight: '200px' }} /></div>}
-                        <div style={{ fontSize: '0.65rem', color: '#999', textAlign: 'right', marginTop: '0.25rem' }}>
-                          {new Date(m.date).toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'})}
-                        </div>
-                      </div>
+      {/* Chat em Tela Cheia Opaca (App e Site) */}
+      {internalChat && (() => {
+        const deal = deals.find(d => d.id === internalChat.dealId);
+        const messages = deal?.messages || [];
+        return (
+          <div
+            className="modal-overlay"
+            style={{ position: 'fixed', inset: 0, width: '100vw', height: '100dvh', background: '#f1f5f9', zIndex: 1480, display: 'flex', flexDirection: 'column', padding: 0 }}
+          >
+            {/* Cabeçalho fixo do Chat */}
+            <div style={{ background: '#ffffff', borderBottom: '1px solid #e2e8f0', padding: '0.85rem 1rem', flexShrink: 0 }}>
+              <div style={{ maxWidth: '860px', width: '100%', margin: '0 auto', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.75rem' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.7rem', minWidth: 0 }}>
+                  <button
+                    type="button"
+                    onClick={() => setInternalChat(null)}
+                    aria-label="Voltar"
+                    style={{ width: '38px', height: '38px', borderRadius: '10px', border: '1px solid #e2e8f0', background: '#f8fafc', color: '#0f172a', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 0, cursor: 'pointer', flexShrink: 0 }}
+                  >
+                    <ArrowLeft size={20} />
+                  </button>
+                  <div style={{ width: '38px', height: '38px', borderRadius: '50%', background: 'linear-gradient(135deg, #FF921C, #ECA427)', color: '#fff', display: 'flex', alignItems: 'center', justifyContent: 'center', fontWeight: 800, fontSize: '0.95rem', flexShrink: 0 }}>
+                    {(deal?.salesperson || 'L').charAt(0).toUpperCase()}
+                  </div>
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ fontWeight: 800, fontSize: '0.98rem', color: '#0f172a', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                      {deal?.salesperson || 'Atendimento da Loja'}
                     </div>
-                  );
-                });
-              })()}
+                    <div style={{ fontSize: '0.74rem', color: '#64748b' }}>
+                      Pedido #{internalChat.dealId.slice(-6)} · {deal?.shippingStatus || 'Em andamento'}
+                    </div>
+                  </div>
+                </div>
+              </div>
             </div>
 
-            <form onSubmit={handleSendInternalMessage} style={{ display: 'flex', gap: '0.5rem' }}>
-              <input 
-                type="text" 
-                placeholder="Digite sua mensagem..." 
-                value={internalChat.msg}
-                onChange={e => setInternalChat({...internalChat, msg: e.target.value})}
-                style={{ flex: 1, padding: '0.75rem 2.5rem 0.75rem 0.75rem', borderRadius: '2rem', border: '1px solid #ccc' }}
-              />
-              <label style={{ position: 'absolute', right: '90px', cursor: 'pointer', display: 'flex', alignItems: 'center', color: '#666', marginTop: '12px' }}>
-                <input type="file" accept="image/*" style={{ display: 'none' }} onChange={(e) => {
-                  const file = e.target.files[0];
-                  if (file) {
-                    const reader = new FileReader();
-                    reader.onloadend = () => setChatAttachment(reader.result);
-                    reader.readAsDataURL(file);
-                  }
-                }} />
-                <span style={{ fontSize: '1.2rem', color: chatAttachment ? 'var(--primary-color)' : 'inherit' }}>📎</span>
-              </label>
-              <button type="submit" className="btn-primary" style={{ borderRadius: '2rem', padding: '0.75rem 1.5rem' }}>
-                Enviar
-              </button>
-            </form>
+            {/* Área rolável das mensagens */}
+            <div style={{ flex: 1, overflowY: 'auto', WebkitOverflowScrolling: 'touch', padding: '1rem' }}>
+              <div style={{ maxWidth: '860px', width: '100%', margin: '0 auto', display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
+                {messages.length === 0 ? (
+                  <div style={{ textAlign: 'center', color: '#64748b', marginTop: '3rem', background: '#ffffff', border: '1px solid #e2e8f0', borderRadius: '14px', padding: '2rem 1rem' }}>
+                    <MessageCircle size={32} style={{ color: '#cbd5e1', marginBottom: '0.5rem' }} />
+                    <div style={{ fontWeight: 700, color: '#334155' }}>Inicie a conversa com o vendedor</div>
+                    <div style={{ fontSize: '0.82rem', marginTop: '0.25rem' }}>Assim que ele responder, você receberá uma notificação!</div>
+                  </div>
+                ) : (
+                  messages.map((m, i) => {
+                    if (m.role === 'system') {
+                      return (
+                        <div key={i} style={{ textAlign: 'center', margin: '0.35rem auto', maxWidth: '90%' }}>
+                          <span style={{ display: 'inline-block', background: '#e2e8f0', color: '#475569', fontSize: '0.73rem', fontWeight: 600, padding: '0.3rem 0.75rem', borderRadius: '999px' }}>
+                            {m.text}
+                          </span>
+                        </div>
+                      );
+                    }
+                    const isClient = m.role === 'client';
+                    return (
+                      <div key={i} style={{ display: 'flex', flexDirection: 'column', alignItems: isClient ? 'flex-end' : 'flex-start' }}>
+                        <div style={{
+                          background: isClient ? '#FF921C' : '#ffffff',
+                          color: isClient ? '#ffffff' : '#0f172a',
+                          padding: '0.75rem 0.95rem',
+                          borderRadius: isClient ? '16px 16px 4px 16px' : '16px 16px 16px 4px',
+                          maxWidth: '82%',
+                          border: isClient ? 'none' : '1px solid #e2e8f0',
+                          boxShadow: '0 1px 3px rgba(15, 23, 42, 0.06)'
+                        }}>
+                          <div style={{ fontSize: '0.72rem', fontWeight: 700, opacity: isClient ? 0.9 : 0.7, marginBottom: '0.2rem' }}>
+                            {isClient ? 'Você' : `${m.sender || 'Vendedor'} · Atendimento`}
+                          </div>
+                          <div style={{ fontSize: '0.92rem', lineHeight: 1.45, wordBreak: 'break-word' }}>
+                            {m.text}
+                          </div>
+                          {m.attachment && (
+                            <div style={{ marginTop: '0.5rem' }}>
+                              <img src={m.attachment} alt="Anexo" style={{ maxWidth: '100%', borderRadius: '8px', maxHeight: '220px', display: 'block' }} />
+                            </div>
+                          )}
+                          <div style={{ fontSize: '0.66rem', opacity: isClient ? 0.85 : 0.55, textAlign: 'right', marginTop: '0.25rem' }}>
+                            {m.date ? new Date(m.date).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }) : ''}
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+
+            {/* Rodapé fixo de envio */}
+            <div style={{ background: '#ffffff', borderTop: '1px solid #e2e8f0', padding: '0.75rem 1rem calc(0.85rem + env(safe-area-inset-bottom, 0px))', flexShrink: 0 }}>
+              <div style={{ maxWidth: '860px', width: '100%', margin: '0 auto' }}>
+                {chatAttachment && (
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', background: '#fff7ed', border: '1px solid rgba(255,146,28,0.3)', borderRadius: '10px', padding: '0.4rem 0.75rem', marginBottom: '0.5rem', fontSize: '0.78rem', color: '#9a3412' }}>
+                    <span>Imagem anexada pronta para envio</span>
+                    <button type="button" onClick={() => setChatAttachment(null)} style={{ background: 'none', border: 'none', color: '#dc2626', fontWeight: 700, cursor: 'pointer' }}>Remover</button>
+                  </div>
+                )}
+                <form onSubmit={handleSendInternalMessage} style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                  <label style={{ width: '42px', height: '42px', borderRadius: '12px', border: '1px solid #e2e8f0', background: chatAttachment ? '#fff7ed' : '#f8fafc', color: chatAttachment ? '#FF921C' : '#64748b', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }} title="Anexar imagem">
+                    <input type="file" accept="image/*" style={{ display: 'none' }} onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      if (file) {
+                        const reader = new FileReader();
+                        reader.onloadend = () => setChatAttachment(reader.result);
+                        reader.readAsDataURL(file);
+                      }
+                    }} />
+                    <FileText size={19} />
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="Digite sua mensagem para o vendedor..."
+                    value={internalChat.msg}
+                    onChange={e => setInternalChat({ ...internalChat, msg: e.target.value })}
+                    style={{ flex: 1, padding: '0.72rem 1rem', borderRadius: '12px', border: '1px solid #cbd5e1', background: '#f8fafc', fontSize: '0.94rem', outline: 'none' }}
+                  />
+                  <button type="submit" className="btn-primary" style={{ borderRadius: '12px', padding: '0.72rem 1.2rem', fontWeight: 700, flexShrink: 0 }}>
+                    Enviar
+                  </button>
+                </form>
+              </div>
+            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* Pix Payment Modal (QR Code + Copia e Cola direto na tela) */}
       {pixPayment && (
@@ -5677,197 +5790,353 @@ function App() {
         </div>
       )}
 
-      {/* Central de Notificações (Produtos Novos, Cupons, Ofertas e NF-e) */}
+      {/* Toast flutuante instantâneo quando o vendedor responde */}
+      {liveReplyToast && !internalChat && (
+        <div
+          style={{
+            position: 'fixed',
+            top: '14px',
+            left: '50%',
+            transform: 'translateX(-50%)',
+            width: 'calc(100% - 24px)',
+            maxWidth: '460px',
+            background: '#0f172a',
+            color: '#ffffff',
+            borderRadius: '14px',
+            padding: '0.85rem 1rem',
+            boxShadow: '0 14px 36px rgba(15, 23, 42, 0.35)',
+            zIndex: 1490,
+            display: 'flex',
+            alignItems: 'center',
+            gap: '0.75rem'
+          }}
+        >
+          <div style={{ width: '36px', height: '36px', borderRadius: '10px', background: 'rgba(255,146,28,0.2)', color: '#FF921C', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
+            <MessageCircle size={19} />
+          </div>
+          <div style={{ flex: 1, minWidth: 0 }}>
+            <div style={{ fontSize: '0.8rem', fontWeight: 700, color: '#FF921C' }}>
+              Resposta de {liveReplyToast.sender}
+            </div>
+            <div style={{ fontSize: '0.82rem', color: '#e2e8f0', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+              {liveReplyToast.text}
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => handleOpenDealChatFromNotif(liveReplyToast.dealId)}
+            style={{ background: '#FF921C', color: '#ffffff', border: 'none', borderRadius: '9px', padding: '0.45rem 0.75rem', fontSize: '0.76rem', fontWeight: 700, cursor: 'pointer', flexShrink: 0 }}
+          >
+            Ver Chat
+          </button>
+        </div>
+      )}
+
+      {/* Central de Notificações em Tela Cheia (App e Site) organizada por categoria */}
       {showNotificationsModal && (
         <div
-          className="modal-overlay loja-fullscreen-sheet-overlay"
-          style={{ position: 'fixed', inset: 0, background: 'rgba(15, 23, 42, 0.55)', backdropFilter: 'blur(4px)', display: 'flex', justifyContent: 'center', alignItems: 'center', zIndex: 1300 }}
-          onClick={() => setShowNotificationsModal(false)}
+          className="modal-overlay"
+          style={{ position: 'fixed', inset: 0, width: '100vw', height: '100dvh', background: '#f8fafc', zIndex: 1380, display: 'flex', flexDirection: 'column', padding: 0 }}
         >
-          <div
-            className="modal-content glass-panel loja-fullscreen-sheet"
-            style={{ width: '100%', maxWidth: '540px', maxHeight: '88vh', display: 'flex', flexDirection: 'column', background: '#fff', borderRadius: '18px', overflow: 'hidden', padding: 0 }}
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '1rem 1.25rem', borderBottom: '1px solid #f1f5f9', background: '#ffffff' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
-                <Bell size={20} color="#FF921C" />
+          {/* Cabeçalho fixo */}
+          <div style={{ background: '#ffffff', borderBottom: '1px solid #e2e8f0', padding: '0.9rem 1rem', flexShrink: 0 }}>
+            <div style={{ maxWidth: '820px', width: '100%', margin: '0 auto', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.75rem' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.7rem' }}>
+                <button
+                  type="button"
+                  onClick={() => setShowNotificationsModal(false)}
+                  aria-label="Voltar"
+                  style={{ width: '38px', height: '38px', borderRadius: '10px', border: '1px solid #e2e8f0', background: '#f8fafc', color: '#0f172a', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 0, cursor: 'pointer', flexShrink: 0 }}
+                >
+                  <ArrowLeft size={20} />
+                </button>
                 <div>
-                  <h2 style={{ margin: 0, fontSize: '1.08rem', fontWeight: 800, color: '#0f172a' }}>Notificações</h2>
-                  <span style={{ fontSize: '0.75rem', color: '#64748b' }}>Produtos novos, cupons e ofertas da loja</span>
+                  <h2 style={{ margin: 0, fontSize: '1.1rem', fontWeight: 800, color: '#0f172a' }}>Central de Notificações</h2>
+                  <span style={{ fontSize: '0.75rem', color: '#64748b' }}>Mensagens do vendedor, pedidos e promoções</span>
                 </div>
               </div>
               <button
                 type="button"
-                onClick={() => setShowNotificationsModal(false)}
-                style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: '10px', width: '34px', height: '34px', fontSize: '1.25rem', cursor: 'pointer', color: '#475569', display: 'flex', alignItems: 'center', justifyContent: 'center' }}
+                onClick={() => handleToggleNotifications(!notificationsEnabled)}
+                style={{
+                  border: 'none',
+                  borderRadius: '999px',
+                  padding: '0.42rem 0.85rem',
+                  fontSize: '0.76rem',
+                  fontWeight: 700,
+                  cursor: 'pointer',
+                  background: notificationsEnabled ? '#dcfce7' : '#FF921C',
+                  color: notificationsEnabled ? '#166534' : '#ffffff',
+                  flexShrink: 0
+                }}
               >
-                ×
+                {notificationsEnabled ? 'Avisos Ativos' : 'Ativar no Celular'}
               </button>
             </div>
 
-            <div style={{ padding: '1rem 1.25rem', overflowY: 'auto', flex: 1, display: 'flex', flexDirection: 'column', gap: '0.9rem', background: '#f8fafc' }}>
-              {/* Controle de Notificações no Celular */}
-              <div style={{ background: '#ffffff', border: '1px solid #e2e8f0', borderRadius: '14px', padding: '0.95rem 1rem', display: 'flex', flexDirection: 'column', gap: '0.7rem' }}>
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.75rem' }}>
-                  <div style={{ minWidth: 0 }}>
-                    <div style={{ fontWeight: 700, fontSize: '0.9rem', color: '#0f172a' }}>
-                      Avisos no seu celular
-                    </div>
-                    <div style={{ fontSize: '0.76rem', color: '#64748b', marginTop: '2px', lineHeight: 1.35 }}>
-                      Receba alertas na barra de notificações quando sair produto novo, cupom ou promoção — mesmo com o app fechado.
-                    </div>
-                  </div>
+            {/* Abas organizadas de filtro */}
+            <div style={{ maxWidth: '820px', width: '100%', margin: '0.85rem auto 0', display: 'flex', gap: '0.45rem', overflowX: 'auto', paddingBottom: '2px' }}>
+              {[
+                { id: 'todas', label: 'Todas' },
+                { id: 'mensagens', label: 'Mensagens', count: unreadSellerReplyDeals.length },
+                { id: 'pedidos', label: 'Pedidos & NF-e', count: hasNfeNotification ? 1 : 0 },
+                { id: 'promocoes', label: 'Promoções', count: unreadStoreNotifsCount },
+              ].map((t) => {
+                const active = notifFilterTab === t.id;
+                return (
                   <button
+                    key={t.id}
                     type="button"
-                    onClick={() => handleToggleNotifications(!notificationsEnabled)}
+                    onClick={() => setNotifFilterTab(t.id)}
                     style={{
                       flexShrink: 0,
-                      border: 'none',
-                      borderRadius: '999px',
                       padding: '0.45rem 0.9rem',
-                      fontSize: '0.78rem',
+                      borderRadius: '999px',
+                      border: active ? 'none' : '1px solid #e2e8f0',
+                      background: active ? '#FF921C' : '#ffffff',
+                      color: active ? '#ffffff' : '#475569',
+                      fontSize: '0.8rem',
                       fontWeight: 700,
                       cursor: 'pointer',
-                      background: notificationsEnabled ? '#dcfce7' : '#FF921C',
-                      color: notificationsEnabled ? '#166534' : '#ffffff'
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: '0.35rem'
                     }}
                   >
-                    {notificationsEnabled ? 'Ativadas' : 'Ativar'}
+                    <span>{t.label}</span>
+                    {t.count > 0 && (
+                      <span style={{ background: active ? 'rgba(255,255,255,0.28)' : '#ef4444', color: '#ffffff', fontSize: '0.68rem', padding: '1px 6px', borderRadius: '999px' }}>
+                        {t.count}
+                      </span>
+                    )}
                   </button>
-                </div>
+                );
+              })}
+            </div>
+          </div>
 
-                {notificationsEnabled && (
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', paddingTop: '0.55rem', borderTop: '1px solid #f1f5f9', gap: '0.5rem' }}>
-                    <span style={{ fontSize: '0.74rem', color: '#166534', fontWeight: 600 }}>
-                      Você já está inscrito nos avisos da loja.
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const testId = `test-${Date.now()}`;
-                        if (window.GesteAndroid?.showNotification) {
-                          window.GesteAndroid.showNotification(testId, 'GESTE Loja · Teste OK!', 'Suas notificações de novidades, cupons e ofertas estão funcionando no celular!', 'test');
-                        } else if ('Notification' in window && Notification.permission === 'granted') {
-                          new Notification('GESTE Loja · Teste OK!', { body: 'Suas notificações estão funcionando!', icon: logo });
-                        }
-                      }}
-                      style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: '8px', padding: '0.3rem 0.65rem', fontSize: '0.73rem', fontWeight: 600, color: '#334155', cursor: 'pointer' }}
-                    >
-                      Testar aviso
-                    </button>
+          {/* Conteúdo rolável centralizado */}
+          <div style={{ flex: 1, overflowY: 'auto', WebkitOverflowScrolling: 'touch', padding: '1rem 1rem 2rem' }}>
+            <div style={{ maxWidth: '820px', width: '100%', margin: '0 auto', display: 'flex', flexDirection: 'column', gap: '0.9rem' }}>
+              {/* Card de status das notificações no celular */}
+              <div style={{ background: '#ffffff', border: '1px solid #e2e8f0', borderRadius: '14px', padding: '0.9rem 1rem', display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.65rem' }}>
+                <div style={{ flex: '1 1 240px' }}>
+                  <div style={{ fontWeight: 700, fontSize: '0.88rem', color: '#0f172a' }}>
+                    {notificationsEnabled ? 'Notificações no dispositivo ativadas' : 'Ative avisos no seu dispositivo'}
                   </div>
+                  <div style={{ fontSize: '0.76rem', color: '#64748b', marginTop: '2px' }}>
+                    Receba alertas quando o vendedor responder suas mensagens, sair produto novo, cupom ou oferta.
+                  </div>
+                </div>
+                {notificationsEnabled && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const testId = `test-${Date.now()}`;
+                      if (window.GesteAndroid?.showNotification) {
+                        window.GesteAndroid.showNotification(testId, 'GESTE Loja · Teste OK!', 'Suas notificações de mensagens, novidades e ofertas estão funcionando!', 'test');
+                      } else if ('Notification' in window && Notification.permission === 'granted') {
+                        new Notification('GESTE Loja · Teste OK!', { body: 'Suas notificações estão funcionando!', icon: logo });
+                      }
+                    }}
+                    style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: '9px', padding: '0.4rem 0.75rem', fontSize: '0.76rem', fontWeight: 700, color: '#334155', cursor: 'pointer' }}
+                  >
+                    Testar aviso
+                  </button>
                 )}
               </div>
 
-              {/* Aviso de NF-e disponível */}
-              {hasNfeNotification && (
-                <div style={{ background: '#ecfdf5', border: '1px solid #a7f3d0', borderRadius: '14px', padding: '0.9rem 1rem', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.75rem' }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem' }}>
-                    <FileText size={19} color="#059669" style={{ flexShrink: 0 }} />
-                    <div>
-                      <div style={{ fontWeight: 700, fontSize: '0.86rem', color: '#065f46' }}>Nota Fiscal disponível</div>
-                      <div style={{ fontSize: '0.76rem', color: '#047857' }}>Você tem uma NF-e emitida em suas compras.</div>
+              {/* SEÇÃO 1: MENSAGENS DO VENDEDOR */}
+              {(notifFilterTab === 'todas' || notifFilterTab === 'mensagens') && (
+                <>
+                  {sellerReplyHistoryDeals.length > 0 && (
+                    <div style={{ fontSize: '0.74rem', fontWeight: 800, textTransform: 'uppercase', letterSpacing: '0.06em', color: '#64748b', marginTop: '0.25rem' }}>
+                      Mensagens do Atendimento ({sellerReplyHistoryDeals.length})
                     </div>
+                  )}
+                  {sellerReplyHistoryDeals.map((deal) => {
+                    const lastAdminMsg = [...(deal.messages || [])].reverse().find(m => m.role === 'admin');
+                    const isUnread = unreadSellerReplyDeals.some(u => u.id === deal.id);
+                    const formattedDate = lastAdminMsg?.date
+                      ? new Date(lastAdminMsg.date).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
+                      : '';
+                    return (
+                      <div
+                        key={`reply-${deal.id}`}
+                        style={{
+                          background: isUnread ? '#fffaf5' : '#ffffff',
+                          border: isUnread ? '1.5px solid rgba(255, 146, 28, 0.5)' : '1px solid #e2e8f0',
+                          borderRadius: '14px',
+                          padding: '1rem',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: '0.5rem'
+                        }}
+                      >
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
+                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem', background: isUnread ? '#FF921C' : '#eff6ff', color: isUnread ? '#ffffff' : '#1d4ed8', padding: '0.2rem 0.6rem', borderRadius: '999px', fontSize: '0.7rem', fontWeight: 700 }}>
+                            <MessageCircle size={13} /> {isUnread ? 'Nova Resposta do Vendedor' : 'Mensagem do Vendedor'}
+                          </span>
+                          <span style={{ fontSize: '0.72rem', color: '#94a3b8' }}>{formattedDate}</span>
+                        </div>
+                        <div style={{ fontWeight: 700, fontSize: '0.92rem', color: '#0f172a' }}>
+                          {lastAdminMsg?.sender || deal.salesperson || 'Vendedor'} respondeu no Pedido #{deal.id.slice(-6)}
+                        </div>
+                        <div style={{ fontSize: '0.84rem', color: '#334155', background: '#f8fafc', border: '1px solid #f1f5f9', borderRadius: '10px', padding: '0.6rem 0.75rem', lineHeight: 1.4 }}>
+                          "{lastAdminMsg?.text}"
+                        </div>
+                        <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                          <button
+                            type="button"
+                            className="btn-primary"
+                            style={{ padding: '0.45rem 0.95rem', fontSize: '0.8rem', borderRadius: '9px' }}
+                            onClick={() => handleOpenDealChatFromNotif(deal.id)}
+                          >
+                            Abrir Conversa
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                  {notifFilterTab === 'mensagens' && sellerReplyHistoryDeals.length === 0 && (
+                    <div style={{ background: '#ffffff', border: '1px solid #e2e8f0', borderRadius: '14px', padding: '2rem 1rem', textAlign: 'center', color: '#64748b' }}>
+                      <MessageCircle size={28} style={{ color: '#cbd5e1', marginBottom: '0.5rem' }} />
+                      <div style={{ fontWeight: 700, color: '#334155' }}>Nenhuma resposta de vendedor ainda</div>
+                      <div style={{ fontSize: '0.8rem', marginTop: '0.2rem' }}>Quando um vendedor responder seu atendimento, aparecerá aqui e no seu celular.</div>
+                    </div>
+                  )}
+                </>
+              )}
+
+              {/* SEÇÃO 2: PEDIDOS & NF-e */}
+              {(notifFilterTab === 'todas' || notifFilterTab === 'pedidos') && hasNfeNotification && (
+                <>
+                  <div style={{ fontSize: '0.74rem', fontWeight: 800, textTransform: 'uppercase', letterSpacing: '0.06em', color: '#64748b', marginTop: '0.25rem' }}>
+                    Pedidos & Notas Fiscais
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => { setShowNotificationsModal(false); setShowMyProfile(true); }}
-                    style={{ background: '#059669', color: '#fff', border: 'none', borderRadius: '8px', padding: '0.4rem 0.75rem', fontSize: '0.76rem', fontWeight: 700, cursor: 'pointer', flexShrink: 0 }}
-                  >
-                    Ver
-                  </button>
+                  <div style={{ background: '#ecfdf5', border: '1px solid #a7f3d0', borderRadius: '14px', padding: '0.95rem 1rem', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.75rem' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem' }}>
+                      <FileText size={20} color="#059669" style={{ flexShrink: 0 }} />
+                      <div>
+                        <div style={{ fontWeight: 700, fontSize: '0.88rem', color: '#065f46' }}>Nota Fiscal disponível</div>
+                        <div style={{ fontSize: '0.78rem', color: '#047857' }}>Você tem uma NF-e emitida pronta para consulta nas suas compras.</div>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => { setShowNotificationsModal(false); setShowMyProfile(true); }}
+                      style={{ background: '#059669', color: '#fff', border: 'none', borderRadius: '9px', padding: '0.45rem 0.85rem', fontSize: '0.78rem', fontWeight: 700, cursor: 'pointer', flexShrink: 0 }}
+                    >
+                      Ver Compras
+                    </button>
+                  </div>
+                </>
+              )}
+
+              {notifFilterTab === 'pedidos' && !hasNfeNotification && (
+                <div style={{ background: '#ffffff', border: '1px solid #e2e8f0', borderRadius: '14px', padding: '2rem 1rem', textAlign: 'center', color: '#64748b' }}>
+                  <Package size={28} style={{ color: '#cbd5e1', marginBottom: '0.5rem' }} />
+                  <div style={{ fontWeight: 700, color: '#334155' }}>Nenhum alerta de pedido pendente</div>
                 </div>
               )}
 
-              {/* Lista de notificações da loja */}
-              {storeNotifications.length === 0 ? (
-                <div style={{ background: '#ffffff', border: '1px solid #e2e8f0', borderRadius: '14px', padding: '2rem 1rem', textAlign: 'center', color: '#64748b' }}>
-                  <Bell size={28} style={{ color: '#cbd5e1', marginBottom: '0.5rem' }} />
-                  <div style={{ fontWeight: 700, fontSize: '0.92rem', color: '#334155' }}>Nenhuma novidade ainda</div>
-                  <div style={{ fontSize: '0.8rem', marginTop: '0.25rem' }}>
-                    Assim que a loja lançar novos produtos, cupons ou ofertas relâmpago, eles aparecerão aqui e no seu celular.
-                  </div>
-                </div>
-              ) : (
-                storeNotifications.map((notif) => {
-                  const badgeCfg = notif.type === 'coupon'
-                    ? { label: 'Cupom Liberado', bg: '#f0fdf4', color: '#15803d', Icon: Ticket }
-                    : notif.type === 'offer'
-                      ? { label: 'Oferta Relâmpago', bg: '#fef2f2', color: '#dc2626', Icon: Tag }
-                      : { label: 'Novo Produto', bg: '#fff7ed', color: '#c2410c', Icon: Package };
-                  const TypeIcon = badgeCfg.Icon;
-                  const formattedDate = notif.createdAt
-                    ? new Date(notif.createdAt).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
-                    : '';
-
-                  return (
-                    <div
-                      key={notif.id}
-                      style={{ background: '#ffffff', border: '1px solid #e2e8f0', borderRadius: '14px', padding: '0.95rem 1rem', display: 'flex', flexDirection: 'column', gap: '0.55rem' }}
-                    >
-                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
-                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem', background: badgeCfg.bg, color: badgeCfg.color, padding: '0.2rem 0.55rem', borderRadius: '999px', fontSize: '0.7rem', fontWeight: 700 }}>
-                          <TypeIcon size={13} /> {badgeCfg.label}
-                        </span>
-                        <span style={{ fontSize: '0.72rem', color: '#94a3b8' }}>{formattedDate}</span>
-                      </div>
-
-                      <div style={{ fontWeight: 700, fontSize: '0.92rem', color: '#0f172a' }}>{notif.title}</div>
-                      <div style={{ fontSize: '0.82rem', color: '#475569', lineHeight: 1.45 }}>{notif.body}</div>
-
-                      <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: '0.2rem' }}>
-                        {notif.type === 'coupon' ? (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              if (notif.couponCode) {
-                                try { navigator.clipboard?.writeText(notif.couponCode); } catch {}
-                              }
-                              setShowNotificationsModal(false);
-                              setActiveTab('cupons');
-                            }}
-                            style={{ background: '#fff7ed', color: '#c2410c', border: '1px solid rgba(255, 146, 28, 0.35)', borderRadius: '8px', padding: '0.38rem 0.75rem', fontSize: '0.78rem', fontWeight: 700, cursor: 'pointer' }}
-                          >
-                            Ver Cupom {notif.couponCode || ''}
-                          </button>
-                        ) : notif.type === 'offer' ? (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setShowNotificationsModal(false);
-                              const found = notif.productId ? catalog.find(p => p.id === notif.productId) : null;
-                              if (found) {
-                                handleViewProduct(found);
-                              } else {
-                                setActiveTab('ofertas');
-                              }
-                            }}
-                            style={{ background: '#fef2f2', color: '#dc2626', border: '1px solid #fecaca', borderRadius: '8px', padding: '0.38rem 0.75rem', fontSize: '0.78rem', fontWeight: 700, cursor: 'pointer' }}
-                          >
-                            Ver Oferta
-                          </button>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setShowNotificationsModal(false);
-                              const found = notif.productId ? catalog.find(p => p.id === notif.productId) : null;
-                              if (found) {
-                                handleViewProduct(found);
-                              } else {
-                                setActiveTab('produtos');
-                              }
-                            }}
-                            style={{ background: '#fff7ed', color: '#c2410c', border: '1px solid rgba(255, 146, 28, 0.35)', borderRadius: '8px', padding: '0.38rem 0.75rem', fontSize: '0.78rem', fontWeight: 700, cursor: 'pointer' }}
-                          >
-                            Conferir Produto
-                          </button>
-                        )}
+              {/* SEÇÃO 3: PROMOÇÕES, PRODUTOS NOVOS E CUPONS */}
+              {(notifFilterTab === 'todas' || notifFilterTab === 'promocoes') && (
+                <>
+                  {storeNotifications.length > 0 && (
+                    <div style={{ fontSize: '0.74rem', fontWeight: 800, textTransform: 'uppercase', letterSpacing: '0.06em', color: '#64748b', marginTop: '0.25rem' }}>
+                      Novidades & Promoções ({storeNotifications.length})
+                    </div>
+                  )}
+                  {storeNotifications.length === 0 && (notifFilterTab === 'promocoes' || (notifFilterTab === 'todas' && sellerReplyHistoryDeals.length === 0 && !hasNfeNotification)) ? (
+                    <div style={{ background: '#ffffff', border: '1px solid #e2e8f0', borderRadius: '14px', padding: '2rem 1rem', textAlign: 'center', color: '#64748b' }}>
+                      <Bell size={28} style={{ color: '#cbd5e1', marginBottom: '0.5rem' }} />
+                      <div style={{ fontWeight: 700, fontSize: '0.92rem', color: '#334155' }}>Nenhuma novidade ainda</div>
+                      <div style={{ fontSize: '0.8rem', marginTop: '0.25rem' }}>
+                        Assim que a loja lançar novos produtos, cupons ou ofertas relâmpago, eles aparecerão aqui e no seu celular.
                       </div>
                     </div>
-                  );
-                })
+                  ) : (
+                    storeNotifications.map((notif) => {
+                      const badgeCfg = notif.type === 'coupon'
+                        ? { label: 'Cupom Liberado', bg: '#f0fdf4', color: '#15803d', Icon: Ticket }
+                        : notif.type === 'offer'
+                          ? { label: 'Oferta Relâmpago', bg: '#fef2f2', color: '#dc2626', Icon: Tag }
+                          : { label: 'Novo Produto', bg: '#fff7ed', color: '#c2410c', Icon: Package };
+                      const TypeIcon = badgeCfg.Icon;
+                      const formattedDate = notif.createdAt
+                        ? new Date(notif.createdAt).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
+                        : '';
+
+                      return (
+                        <div
+                          key={notif.id}
+                          style={{ background: '#ffffff', border: '1px solid #e2e8f0', borderRadius: '14px', padding: '0.95rem 1rem', display: 'flex', flexDirection: 'column', gap: '0.55rem' }}
+                        >
+                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
+                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem', background: badgeCfg.bg, color: badgeCfg.color, padding: '0.2rem 0.55rem', borderRadius: '999px', fontSize: '0.7rem', fontWeight: 700 }}>
+                              <TypeIcon size={13} /> {badgeCfg.label}
+                            </span>
+                            <span style={{ fontSize: '0.72rem', color: '#94a3b8' }}>{formattedDate}</span>
+                          </div>
+
+                          <div style={{ fontWeight: 700, fontSize: '0.92rem', color: '#0f172a' }}>{notif.title}</div>
+                          <div style={{ fontSize: '0.82rem', color: '#475569', lineHeight: 1.45 }}>{notif.body}</div>
+
+                          <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: '0.2rem' }}>
+                            {notif.type === 'coupon' ? (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  if (notif.couponCode) {
+                                    try { navigator.clipboard?.writeText(notif.couponCode); } catch {}
+                                  }
+                                  setShowNotificationsModal(false);
+                                  setActiveTab('cupons');
+                                }}
+                                style={{ background: '#fff7ed', color: '#c2410c', border: '1px solid rgba(255, 146, 28, 0.35)', borderRadius: '8px', padding: '0.38rem 0.75rem', fontSize: '0.78rem', fontWeight: 700, cursor: 'pointer' }}
+                              >
+                                Ver Cupom {notif.couponCode || ''}
+                              </button>
+                            ) : notif.type === 'offer' ? (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setShowNotificationsModal(false);
+                                  const found = notif.productId ? catalog.find(p => p.id === notif.productId) : null;
+                                  if (found) {
+                                    handleViewProduct(found);
+                                  } else {
+                                    setActiveTab('ofertas');
+                                  }
+                                }}
+                                style={{ background: '#fef2f2', color: '#dc2626', border: '1px solid #fecaca', borderRadius: '8px', padding: '0.38rem 0.75rem', fontSize: '0.78rem', fontWeight: 700, cursor: 'pointer' }}
+                              >
+                                Ver Oferta
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setShowNotificationsModal(false);
+                                  const found = notif.productId ? catalog.find(p => p.id === notif.productId) : null;
+                                  if (found) {
+                                    handleViewProduct(found);
+                                  } else {
+                                    setActiveTab('produtos');
+                                  }
+                                }}
+                                style={{ background: '#fff7ed', color: '#c2410c', border: '1px solid rgba(255, 146, 28, 0.35)', borderRadius: '8px', padding: '0.38rem 0.75rem', fontSize: '0.78rem', fontWeight: 700, cursor: 'pointer' }}
+                              >
+                                Conferir Produto
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })
+                  )}
+                </>
               )}
             </div>
           </div>
