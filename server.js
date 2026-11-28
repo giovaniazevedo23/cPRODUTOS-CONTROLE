@@ -238,7 +238,18 @@ app.post('/api/infinitepay/create-link', async (req, res) => {
     const proto = req.headers['x-forwarded-proto'] || req.protocol || 'https';
     const host = req.headers['x-forwarded-host'] || req.get('host');
     const origin = `${proto}://${host}`;
-    const redirectUrl = `${origin}/?ip_return=1&order_nsu=${encodeURIComponent(finalOrderNsu)}`;
+    let redirectUrl = `${origin}/?ip_return=1&order_nsu=${encodeURIComponent(finalOrderNsu)}`;
+    if (typeof req.body?.customRedirectUrl === 'string') {
+      const candidate = req.body.customRedirectUrl.trim();
+      if (
+        candidate.startsWith('https://meucontrole-hbe8.onrender.com/') ||
+        candidate.startsWith('https://geste.onrender.com/') ||
+        candidate.startsWith('https://geste.ong.br/') ||
+        candidate.startsWith('http://localhost:')
+      ) {
+        redirectUrl = candidate;
+      }
+    }
     const webhookUrl = `${origin}/api/infinitepay-webhook`;
 
     const payload = {
