@@ -5234,7 +5234,7 @@ function App() {
                 type="button"
                 className="close-btn"
                 onClick={() => setPixPayment(null)}
-                style={{ width: '32px', height: '32px', borderRadius: '8px', background: '#f8fafc', border: '1px solid #e2e8f0', cursor: 'pointer', fontSize: '1.2rem' }}
+                style={{ width: '34px', height: '34px', padding: 0, lineHeight: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', borderRadius: '10px', background: '#f8fafc', border: '1px solid #e2e8f0', cursor: 'pointer', fontSize: '1.25rem', color: '#475569' }}
               >
                 ×
               </button>
@@ -5243,8 +5243,8 @@ function App() {
               Escaneie o QR Code com o app do seu banco ou copie o código abaixo para pagar{' '}
               <strong style={{ color: '#0f172a' }}>R$ {pixPayment.total.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</strong>.
             </p>
-            <div style={{ background: '#ffffff', padding: '0.85rem', borderRadius: '14px', border: '1px solid #e2e8f0', display: 'inline-block', marginBottom: '1rem' }}>
-              <img src={`data:image/png;base64,${pixPayment.qrCodeBase64}`} alt="QR Code PIX" style={{ width: '210px', height: '210px', display: 'block' }} />
+            <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', alignSelf: 'center', background: '#ffffff', padding: '0.9rem', borderRadius: '16px', border: '1px solid #e2e8f0', margin: '0 auto 1rem', width: 'fit-content', boxShadow: '0 2px 10px rgba(15, 23, 42, 0.04)' }}>
+              <img src={`data:image/png;base64,${pixPayment.qrCodeBase64}`} alt="QR Code PIX" style={{ width: '216px', height: '216px', display: 'block' }} />
             </div>
 
             <div style={{ marginBottom: '1.15rem', textAlign: 'left' }}>
@@ -5278,8 +5278,15 @@ function App() {
               @keyframes spin { 0% { transform: rotate(0deg); } 100% { transform: rotate(360deg); } }
             `}</style>
 
-            <div style={{ marginTop: '1rem' }}>
-              <button className="btn-secondary" onClick={() => setPixPayment(null)}>Cancelar Operação</button>
+            <div style={{ marginTop: '0.75rem', display: 'flex', justifyContent: 'center' }}>
+              <button
+                type="button"
+                className="btn-secondary"
+                style={{ width: '100%', justifyContent: 'center', borderRadius: '10px' }}
+                onClick={() => setPixPayment(null)}
+              >
+                Cancelar Operação
+              </button>
             </div>
           </div>
         </div>
