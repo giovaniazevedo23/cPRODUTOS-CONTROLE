@@ -8,6 +8,7 @@ import { db, auth } from './firebase';
 import emailjs from '@emailjs/browser';
 import { Bell, Headset, User, ShoppingBag, Package, History, CreditCard, ShoppingCart, Search, Heart, Sparkles, Smartphone, Home, Tag, LogOut, Star, MapPin, FileText, ArrowLeft, MessageCircle, Ticket, Download, ShieldCheck, Eye, EyeOff, Trash2, CheckCircle2, Mail, X } from 'lucide-react';
 import AppInstallBanner, { isRunningInAndroidApp } from './components/AppInstallBanner';
+import ResetPasswordPage from './components/ResetPasswordPage';
 
 function SwipeDismissCard({ onDismiss, children }) {
   const [offsetX, setOffsetX] = useState(0);
@@ -206,10 +207,8 @@ function App() {
   const [otpChallenge, setOtpChallenge] = useState(null); // { email, code, expiresAt, attempts, pendingData }
   const [otpInput, setOtpInput] = useState('');
   const [otpCooldown, setOtpCooldown] = useState(0);
-  // Redefinição de senha dentro da própria GESTE Loja (com entrada automática após salvar)
-  const [passwordResetChallenge, setPasswordResetChallenge] = useState(null); // { oobCode, email }
-  const [resetNewPassword, setResetNewPassword] = useState('');
-  const [resetConfirmPassword, setResetConfirmPassword] = useState('');
+  // Redefinição de senha em página própria e separada (/redefinir-senha)
+  const [passwordResetChallenge, setPasswordResetChallenge] = useState(null); // { status: 'checking'|'ready'|'invalid'|'success', oobCode, email, errorMsg, successMsg }
   const [isConfirmingReset, setIsConfirmingReset] = useState(false);
 
   // Sistema de Notificações (Celular + Central dentro do App)
@@ -938,47 +937,52 @@ function App() {
     }
   }, [resolvedCompanyFromUrl]);
 
-  // Detecta link de redefinição de senha (?mode=resetPassword&oobCode=...) ou retorno pós-troca (?resetDone=1)
+  // Detecta link de redefinição de senha (/#/redefinir-senha?oobCode=... ou /?mode=resetPassword&oobCode=...) ou retorno (?resetDone=1)
   useEffect(() => {
     if (typeof window === 'undefined') return;
-    const params = new URLSearchParams(window.location.search);
-    const mode = params.get('mode');
-    const oobCode = params.get('oobCode');
-    const resetDone = params.get('resetDone');
-    const paramEmail = (params.get('email') || '').trim().toLowerCase();
+    const parseResetParams = () => {
+      const searchParams = new URLSearchParams(window.location.search);
+      const rawHash = window.location.hash || '';
+      const hashQuery = rawHash.includes('?') ? rawHash.slice(rawHash.indexOf('?') + 1) : '';
+      const hashParams = new URLSearchParams(hashQuery);
+      const isResetRoute = rawHash.includes('redefinir-senha') || window.location.pathname.includes('redefinir-senha');
+      const mode = hashParams.get('mode') || searchParams.get('mode') || (isResetRoute ? 'resetPassword' : '');
+      const oobCode = hashParams.get('oobCode') || searchParams.get('oobCode') || '';
+      const resetDone = hashParams.get('resetDone') || searchParams.get('resetDone') || '';
+      const paramEmail = (hashParams.get('email') || searchParams.get('email') || '').trim().toLowerCase();
 
-    if (mode === 'resetPassword' && oobCode) {
-      setLoginMode('login');
-      setCustomerInfo(null);
-      verifyPasswordResetCode(auth, oobCode)
-        .then((verifiedEmail) => {
-          const clean = (verifiedEmail || paramEmail || '').trim().toLowerCase();
-          setPasswordResetChallenge({ oobCode, email: clean });
-          if (clean) setLoginForm(prev => ({ ...prev, email: clean, password: '' }));
-          setAuthFeedback({
-            type: 'success',
-            title: 'Link validado com sucesso!',
-            text: `Crie sua nova senha abaixo para ${clean}. Ao salvar, entraremos automaticamente na sua conta.`
+      if (mode === 'resetPassword' && oobCode) {
+        setPasswordResetChallenge({ status: 'checking', oobCode, email: paramEmail, errorMsg: '', successMsg: '' });
+        verifyPasswordResetCode(auth, oobCode)
+          .then((verifiedEmail) => {
+            const clean = (verifiedEmail || paramEmail || '').trim().toLowerCase();
+            setPasswordResetChallenge({ status: 'ready', oobCode, email: clean, errorMsg: '', successMsg: '' });
+            if (clean) setLoginForm(prev => ({ ...prev, email: clean, password: '' }));
+          })
+          .catch(() => {
+            setPasswordResetChallenge({
+              status: 'invalid',
+              oobCode: '',
+              email: paramEmail,
+              errorMsg: 'Este link de redefinição expirou ou já foi utilizado. Volte para a loja e solicite um novo link.',
+              successMsg: '',
+            });
           });
-        })
-        .catch(() => {
-          setAuthFeedback({
-            type: 'error',
-            title: 'Link expirado ou já utilizado',
-            text: 'Este link de redefinição já foi usado ou venceu. Digite seu e-mail abaixo e toque em "Esqueci minha senha" para receber um novo.'
-          });
-          try { window.history.replaceState({}, '', window.location.pathname); } catch {}
+      } else if (resetDone === '1') {
+        setLoginMode('login');
+        if (paramEmail) setLoginForm(prev => ({ ...prev, email: paramEmail, password: '' }));
+        setAuthFeedback({
+          type: 'success',
+          title: 'Senha alterada! Agora é só entrar',
+          text: `Digite sua nova senha abaixo${paramEmail ? ` para ${paramEmail}` : ''} e toque em Entrar.`
         });
-    } else if (resetDone === '1') {
-      setLoginMode('login');
-      if (paramEmail) setLoginForm(prev => ({ ...prev, email: paramEmail, password: '' }));
-      setAuthFeedback({
-        type: 'success',
-        title: 'Senha alterada! Agora é só entrar',
-        text: `Digite sua nova senha abaixo${paramEmail ? ` para ${paramEmail}` : ''} e toque em Entrar.`
-      });
-      try { window.history.replaceState({}, '', window.location.pathname); } catch {}
-    }
+        try { window.history.replaceState({}, '', window.location.pathname); } catch {}
+      }
+    };
+
+    parseResetParams();
+    window.addEventListener('hashchange', parseResetParams);
+    return () => window.removeEventListener('hashchange', parseResetParams);
   }, []);
 
   const sendBrandedCustomerResetEmail = async (targetEmail, resetUrl) => {
@@ -1026,28 +1030,18 @@ function App() {
     );
   };
 
-  const handleConfirmBrandedPasswordReset = async (e) => {
-    e.preventDefault();
+  const handleConfirmBrandedPasswordReset = async (newPwd) => {
     if (!passwordResetChallenge?.oobCode) return;
-    setAuthFeedback(null);
-
-    if (!resetNewPassword || resetNewPassword.length < 6) {
-      setAuthFeedback({ type: 'error', title: 'Senha muito curta', text: 'Crie uma senha com pelo menos 6 caracteres.' });
-      return;
-    }
-    if (resetNewPassword !== resetConfirmPassword) {
-      setAuthFeedback({ type: 'error', title: 'As senhas não conferem', text: 'Digite exatamente a mesma senha nos dois campos.' });
-      return;
-    }
 
     setIsConfirmingReset(true);
+    setPasswordResetChallenge(prev => prev ? { ...prev, errorMsg: '' } : prev);
     try {
       const cleanEmail = (passwordResetChallenge.email || '').trim().toLowerCase();
-      await confirmPasswordReset(auth, passwordResetChallenge.oobCode, resetNewPassword);
+      await confirmPasswordReset(auth, passwordResetChallenge.oobCode, newPwd);
 
       // Entra automaticamente na loja com a nova senha!
       try { await signOut(auth); } catch {}
-      const cred = await signInWithEmailAndPassword(auth, cleanEmail, resetNewPassword);
+      const cred = await signInWithEmailAndPassword(auth, cleanEmail, newPwd);
       const uid = cred.user.uid;
       setIsEmailVerified(true);
 
@@ -1064,7 +1058,7 @@ function App() {
       const effectiveCnpj = resolvedCompanyFromUrl?.cnpj || foundData?.cnpj || companies[0]?.cnpj || '';
       const companyId = effectiveCnpj.replace(/\D/g, '') || 'default';
       const nowIso = new Date().toISOString();
-      const hint = makePasswordHint(resetNewPassword);
+      const hint = makePasswordHint(newPwd);
 
       const mergedProfile = {
         uid,
@@ -1104,20 +1098,27 @@ function App() {
         }, { merge: true });
       } catch {}
 
-      setPasswordResetChallenge(null);
-      setResetNewPassword('');
-      setResetConfirmPassword('');
-      try { window.history.replaceState({}, '', window.location.pathname); } catch {}
-      setCustomerInfo(mergedProfile);
+      try { window.history.replaceState({}, '', '/'); } catch {}
+      setPasswordResetChallenge({
+        status: 'success',
+        oobCode: '',
+        email: cleanEmail,
+        errorMsg: '',
+        successMsg: `Sua nova senha para ${cleanEmail} foi confirmada! Entrando automaticamente na GESTE Loja...`,
+      });
+      setTimeout(() => {
+        setPasswordResetChallenge(null);
+        setCustomerInfo(mergedProfile);
+      }, 1200);
     } catch (err) {
       console.error('Erro ao confirmar nova senha na loja:', err);
       let msg = `Não foi possível salvar a nova senha (${err.code || err.message}).`;
+      let nextStatus = 'ready';
       if (err.code === 'auth/expired-action-code' || err.code === 'auth/invalid-action-code') {
-        msg = 'Este link expirou ou já foi usado. Solicite um novo link clicando em "Esqueci minha senha".';
-        setPasswordResetChallenge(null);
-        try { window.history.replaceState({}, '', window.location.pathname); } catch {}
+        msg = 'Este link expirou ou já foi usado. Volte para a loja e solicite um novo link.';
+        nextStatus = 'invalid';
       }
-      setAuthFeedback({ type: 'error', title: 'Erro ao atualizar senha', text: msg });
+      setPasswordResetChallenge(prev => prev ? { ...prev, status: nextStatus, errorMsg: msg } : prev);
     } finally {
       setIsConfirmingReset(false);
     }
@@ -2773,6 +2774,25 @@ function App() {
     }
   };
 
+  if (passwordResetChallenge) {
+    return (
+      <ResetPasswordPage
+        appName="GESTE Loja"
+        status={passwordResetChallenge.status}
+        email={passwordResetChallenge.email}
+        errorMsg={passwordResetChallenge.errorMsg}
+        successMsg={passwordResetChallenge.successMsg}
+        submitting={isConfirmingReset}
+        onSubmit={handleConfirmBrandedPasswordReset}
+        onGoToLogin={() => {
+          setPasswordResetChallenge(null);
+          setLoginMode('login');
+          try { window.history.replaceState({}, '', '/'); } catch {}
+        }}
+      />
+    );
+  }
+
   if (!customerInfo) {
       return (
         <div className={`login-page-shell ${insideApp ? 'is-android-app' : ''}`}>
@@ -2820,75 +2840,7 @@ function App() {
                   </div>
                 )}
 
-                {passwordResetChallenge ? (
-                  <form onSubmit={handleConfirmBrandedPasswordReset}>
-                    <div style={{ background: '#fff7ed', border: '1px solid rgba(255, 146, 28, 0.35)', borderRadius: '14px', padding: '1rem', marginBottom: '1.25rem', textAlign: 'center' }}>
-                      <div style={{ fontSize: '0.82rem', color: '#9a3412', fontWeight: 700, marginBottom: '0.25rem' }}>Criar Nova Senha — GESTE Loja</div>
-                      <div style={{ fontSize: '0.84rem', color: '#475569' }}>
-                        Conta: <strong style={{ color: '#111827' }}>{passwordResetChallenge.email}</strong><br />
-                        <span style={{ fontSize: '0.78rem', color: '#64748b' }}>Ao salvar, entraremos automaticamente na sua conta.</span>
-                      </div>
-                    </div>
-
-                    <div className="form-group login-field">
-                      <label>Nova Senha (mínimo 6 caracteres)</label>
-                      <div style={{ position: 'relative', width: '100%' }}>
-                        <input
-                          type={showLoginPassword ? 'text' : 'password'}
-                          required
-                          minLength={6}
-                          autoFocus
-                          autoComplete="new-password"
-                          placeholder="Digite sua nova senha"
-                          value={resetNewPassword}
-                          onChange={e => setResetNewPassword(e.target.value)}
-                          style={{ width: '100%', paddingRight: '46px', boxSizing: 'border-box' }}
-                        />
-                        <button
-                          type="button"
-                          onClick={() => setShowLoginPassword(!showLoginPassword)}
-                          aria-label="Mostrar ou ocultar senha"
-                          style={{ position: 'absolute', right: '10px', top: '50%', transform: 'translateY(-50%)', background: 'none', border: 'none', color: '#64748b', cursor: 'pointer', display: 'flex', alignItems: 'center', padding: '4px' }}
-                        >
-                          {showLoginPassword ? <EyeOff size={18} /> : <Eye size={18} />}
-                        </button>
-                      </div>
-                    </div>
-
-                    <div className="form-group login-field">
-                      <label>Confirmar Nova Senha</label>
-                      <input
-                        type={showLoginPassword ? 'text' : 'password'}
-                        required
-                        minLength={6}
-                        autoComplete="new-password"
-                        placeholder="Repita sua nova senha"
-                        value={resetConfirmPassword}
-                        onChange={e => setResetConfirmPassword(e.target.value)}
-                      />
-                    </div>
-
-                    <button type="submit" disabled={isConfirmingReset} className="btn-primary login-submit-btn">
-                      {isConfirmingReset ? 'Salvando e entrando...' : 'Salvar Nova Senha e Entrar'}
-                    </button>
-
-                    <div style={{ textAlign: 'center', marginTop: '0.9rem' }}>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setPasswordResetChallenge(null);
-                          setResetNewPassword('');
-                          setResetConfirmPassword('');
-                          setAuthFeedback(null);
-                          try { window.history.replaceState({}, '', window.location.pathname); } catch {}
-                        }}
-                        style={{ background: 'none', border: 'none', color: '#64748b', fontWeight: 600, fontSize: '0.84rem', cursor: 'pointer', textDecoration: 'underline' }}
-                      >
-                        Voltar para o login
-                      </button>
-                    </div>
-                  </form>
-                ) : otpChallenge ? (
+                {otpChallenge ? (
                   <form onSubmit={handleConfirmRegisterOtp}>
                     <div style={{ background: '#fff7ed', border: '1px solid rgba(255, 146, 28, 0.35)', borderRadius: '14px', padding: '1rem', marginBottom: '1.25rem', textAlign: 'center' }}>
                       <div style={{ fontSize: '0.82rem', color: '#9a3412', fontWeight: 700, marginBottom: '0.25rem' }}>Verificação obrigatória de e-mail</div>

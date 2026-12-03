@@ -202,7 +202,7 @@ app.post('/api/auth/request-password-reset', async (req, res) => {
       return res.json({ ok: false, fallback: true });
     }
 
-    const brandedResetUrl = `${safeOrigin}/?mode=resetPassword&oobCode=${encodeURIComponent(oobCode)}&email=${encodeURIComponent(cleanEmail)}`;
+    const brandedResetUrl = `${safeOrigin}/#/redefinir-senha?mode=resetPassword&oobCode=${encodeURIComponent(oobCode)}&email=${encodeURIComponent(cleanEmail)}`;
     return res.json({ ok: true, resetUrl: brandedResetUrl });
   } catch (err) {
     console.error('Erro request-password-reset:', err?.code || err?.message || err);
@@ -317,7 +317,7 @@ app.post('/api/admin/update-customer-email', async (req, res) => {
         });
         const oobCode = new URL(fbLink).searchParams.get('oobCode');
         if (oobCode) {
-          resetUrl = `https://geste.onrender.com/?mode=resetPassword&oobCode=${encodeURIComponent(oobCode)}&email=${encodeURIComponent(cleanNew)}`;
+          resetUrl = `https://geste.onrender.com/#/redefinir-senha?mode=resetPassword&oobCode=${encodeURIComponent(oobCode)}&email=${encodeURIComponent(cleanNew)}`;
         }
       } catch (resetErr) {
         console.warn('Aviso ao gerar resetUrl pós-troca de e-mail:', resetErr?.message || resetErr);
