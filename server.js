@@ -171,6 +171,9 @@ app.post('/api/auth/check-email-domain', async (req, res) => {
 });
 
 const ALLOWED_RESET_ORIGINS = [
+  'https://painel.geste.app.br',
+  'https://geste.app.br',
+  'https://www.geste.app.br',
   'https://meucontrole-hbe8.onrender.com',
   'https://geste.onrender.com',
   'http://localhost:5173',
@@ -182,8 +185,9 @@ const ALLOWED_RESET_ORIGINS = [
 app.post('/api/auth/request-password-reset', async (req, res) => {
   try {
     const cleanEmail = String(req.body?.email || '').trim().toLowerCase();
-    const rawOrigin = String(req.body?.appOrigin || 'https://meucontrole-hbe8.onrender.com').replace(/\/+$/, '');
-    const safeOrigin = ALLOWED_RESET_ORIGINS.includes(rawOrigin) ? rawOrigin : 'https://meucontrole-hbe8.onrender.com';
+    const rawOrigin = String(req.body?.appOrigin || 'https://painel.geste.app.br').replace(/\/+$/, '');
+    const isGesteSubdomain = /^https:\/\/[a-z0-9-]+\.geste\.app\.br$/i.test(rawOrigin);
+    const safeOrigin = (ALLOWED_RESET_ORIGINS.includes(rawOrigin) || isGesteSubdomain) ? rawOrigin : 'https://painel.geste.app.br';
 
     if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(cleanEmail)) {
       return res.status(400).json({ ok: false, error: 'Informe um endereço de e-mail válido.' });
@@ -313,11 +317,11 @@ app.post('/api/admin/update-customer-email', async (req, res) => {
     if (sendResetLink && authUpdated) {
       try {
         const fbLink = await firebaseAdminAuth.generatePasswordResetLink(cleanNew, {
-          url: `https://geste.onrender.com/?resetDone=1&email=${encodeURIComponent(cleanNew)}`,
+          url: `https://geste.app.br/?resetDone=1&email=${encodeURIComponent(cleanNew)}`,
         });
         const oobCode = new URL(fbLink).searchParams.get('oobCode');
         if (oobCode) {
-          resetUrl = `https://geste.onrender.com/#/redefinir-senha?mode=resetPassword&oobCode=${encodeURIComponent(oobCode)}&email=${encodeURIComponent(cleanNew)}`;
+          resetUrl = `https://geste.app.br/#/redefinir-senha?mode=resetPassword&oobCode=${encodeURIComponent(oobCode)}&email=${encodeURIComponent(cleanNew)}`;
         }
       } catch (resetErr) {
         console.warn('Aviso ao gerar resetUrl pós-troca de e-mail:', resetErr?.message || resetErr);
@@ -437,9 +441,11 @@ app.post('/api/infinitepay/create-link', async (req, res) => {
     if (typeof req.body?.customRedirectUrl === 'string') {
       const candidate = req.body.customRedirectUrl.trim();
       if (
+        candidate.startsWith('https://painel.geste.app.br/') ||
+        candidate.startsWith('https://geste.app.br/') ||
+        candidate.startsWith('https://www.geste.app.br/') ||
         candidate.startsWith('https://meucontrole-hbe8.onrender.com/') ||
         candidate.startsWith('https://geste.onrender.com/') ||
-        candidate.startsWith('https://geste.ong.br/') ||
         candidate.startsWith('http://localhost:')
       ) {
         redirectUrl = candidate;
@@ -746,7 +752,7 @@ app.get(/.*/, (req, res) => {
 // Self-ping to keep Render free tier alive
 const PING_INTERVAL = 14 * 60 * 1000; // 14 minutes
 setInterval(() => {
-  const url = 'https://geste.onrender.com/ping';
+  const url = 'https://geste.app.br/ping';
   fetch(url)
     .then(() => console.log(`[Keep-Alive] Ping sent to ${url}`))
     .catch((err) => console.error(`[Keep-Alive] Error:`, err.message));

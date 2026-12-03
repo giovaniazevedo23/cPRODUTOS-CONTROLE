@@ -274,11 +274,9 @@ function App() {
   const [urlStoreParam] = useState(() => {
     try {
       const host = (window.location.hostname || '').toLowerCase();
-      const parts = host.split('.').filter(Boolean);
-      const isHostedPlatform = host.endsWith('onrender.com') || host.endsWith('firebaseapp.com') || host.endsWith('web.app') || host === 'localhost' || /^\d+\.\d+\.\d+\.\d+$/.test(host);
-      if (!isHostedPlatform && parts.length >= 3) {
-        const sub = parts[0];
-        if (sub && !['www', 'app', 'loja', 'gestao', 'admin'].includes(sub)) {
+      if (host.endsWith('.geste.app.br')) {
+        const sub = host.slice(0, -'.geste.app.br'.length);
+        if (sub && !sub.includes('.') && !['www', 'painel', 'app', 'loja', 'gestao', 'admin'].includes(sub)) {
           sessionStorage.setItem('geste_loja_locked_slug', sub);
           return sub;
         }
@@ -946,7 +944,7 @@ function App() {
     });
   };
 
-  // Vincula automaticamente a loja quando vem por subdomínio (minhaloja.geste.com.br), /loja/slug ou ?loja=slug
+  // Vincula automaticamente a loja quando vem por subdomínio (minhaloja.geste.app.br), /loja/slug ou ?loja=slug
   const resolvedCompanyFromUrl = (() => {
     if (!companies || companies.length === 0) return null;
     if (urlStoreParam) {
@@ -1029,7 +1027,7 @@ function App() {
     const resetHtml = `
       <div style="font-family: 'Segoe UI', Arial, sans-serif; color: #1F2937; max-width: 560px; margin: 0 auto; background: #ffffff; border-radius: 16px; overflow: hidden; border: 1px solid #E5E7EB; box-shadow: 0 10px 28px rgba(15, 23, 42, 0.08);">
         <div style="background: linear-gradient(135deg, #FF921C 0%, #ECA427 100%); padding: 28px 24px; text-align: center; color: #ffffff;">
-          <img src="https://meucontrole-hbe8.onrender.com/favicon.jpg" alt="GESTE Loja" style="width: 68px; height: 68px; border-radius: 16px; border: 3px solid rgba(255,255,255,0.85); margin-bottom: 10px; box-shadow: 0 4px 12px rgba(0,0,0,0.15);" />
+          <img src="https://painel.geste.app.br/favicon.jpg" alt="GESTE Loja" style="width: 68px; height: 68px; border-radius: 16px; border: 3px solid rgba(255,255,255,0.85); margin-bottom: 10px; box-shadow: 0 4px 12px rgba(0,0,0,0.15);" />
           <h1 style="margin: 0; font-size: 23px; font-weight: 800; letter-spacing: -0.01em;">GESTE Loja</h1>
           <p style="margin: 6px 0 0; font-size: 13px; opacity: 0.95;">Redefinição Segura de Senha</p>
         </div>
@@ -1182,7 +1180,7 @@ function App() {
       try {
         const ctrl = new AbortController();
         const timer = setTimeout(() => ctrl.abort(), 6000);
-        const res = await fetch('https://geste.onrender.com/api/auth/request-password-reset', {
+        const res = await fetch('https://geste.app.br/api/auth/request-password-reset', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ email: cleanEmail, appOrigin: window.location.origin }),
@@ -1393,7 +1391,7 @@ function App() {
     const otpHtml = `
       <div style="font-family: 'Segoe UI', Arial, sans-serif; color: #1F2937; max-width: 560px; margin: 0 auto; background: #ffffff; padding: 32px; border-radius: 14px; border-top: 5px solid #FF921C; box-shadow: 0 8px 24px rgba(0,0,0,0.08);">
         <div style="text-align: center; margin-bottom: 24px;">
-          <img src="https://meucontrole-hbe8.onrender.com/favicon.jpg" alt="GESTE" style="width: 68px; height: 68px; border-radius: 14px; margin-bottom: 10px;" />
+          <img src="https://painel.geste.app.br/favicon.jpg" alt="GESTE" style="width: 68px; height: 68px; border-radius: 14px; margin-bottom: 10px;" />
           <h1 style="color: #FF921C; margin: 0; font-size: 24px; font-weight: 800;">GESTE Loja</h1>
           <p style="color: #64748B; font-size: 13px; margin: 4px 0 0;">Confirmação de E-mail</p>
         </div>
@@ -5982,7 +5980,7 @@ function App() {
                       <!-- Call to Action Block (Dark Area) -->
                       <div style="background-color: #0f172a; padding: 40px 30px; text-align: center;">
                         <p style="color: #f8fafc; font-size: 16px; font-weight: 500; margin-top: 0; margin-bottom: 25px;">👉 Esqueceu de enviar alguma informação ou anexo?</p>
-                        <a href="https://geste.onrender.com" style="background-color: #eab308; color: #0f172a; text-decoration: none; padding: 14px 32px; border-radius: 8px; font-weight: 700; font-size: 16px; display: inline-block; box-shadow: 0 4px 6px rgba(234, 179, 8, 0.25); text-transform: uppercase; letter-spacing: 0.5px;">ATUALIZAR MEU CHAMADO</a>
+                        <a href="https://geste.app.br" style="background-color: #eab308; color: #0f172a; text-decoration: none; padding: 14px 32px; border-radius: 8px; font-weight: 700; font-size: 16px; display: inline-block; box-shadow: 0 4px 6px rgba(234, 179, 8, 0.25); text-transform: uppercase; letter-spacing: 0.5px;">ATUALIZAR MEU CHAMADO</a>
                       </div>
                       
                       <!-- Conclusão -->
@@ -5994,7 +5992,7 @@ function App() {
                       <!-- Footer -->
                       <div style="background-color: #f8fafc; padding: 30px; text-align: center; border-top: 1px solid #e2e8f0;">
                         <h2 style="color: #FF921C; margin: 0 0 10px 0; font-size: 24px; font-weight: 800;">GESTE</h2>
-                        <a href="https://geste.onrender.com" style="color: #64748b; text-decoration: none; font-size: 14px; font-weight: 500;">www.geste.onrender.com</a>
+                        <a href="https://geste.app.br" style="color: #64748b; text-decoration: none; font-size: 14px; font-weight: 500;">www.geste.app.br</a>
                         
                         <!-- Redes Sociais Simbólicas -->
                         <div style="margin: 20px 0;">
