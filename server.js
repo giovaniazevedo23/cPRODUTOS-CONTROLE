@@ -5,9 +5,39 @@ import crypto from 'crypto';
 import dns from 'dns';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import admin from 'firebase-admin';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+
+// Inicialização opcional do Firebase Admin SDK (habilita e-mail 100% personalizado de redefinição
+// de senha + troca segura de e-mail de clientes pelo Administrador via GESTE Gestão)
+let firebaseAdminAuth = null;
+let firebaseAdminDb = null;
+try {
+  const rawJson = (process.env.FIREBASE_SERVICE_ACCOUNT_JSON || '').trim();
+  const rawB64 = (process.env.FIREBASE_SERVICE_ACCOUNT_BASE64 || '').trim();
+  let serviceAccount = null;
+  if (rawJson) {
+    serviceAccount = JSON.parse(rawJson);
+  } else if (rawB64) {
+    serviceAccount = JSON.parse(Buffer.from(rawB64, 'base64').toString('utf8'));
+  }
+  if (serviceAccount && serviceAccount.project_id && serviceAccount.private_key && serviceAccount.client_email) {
+    if (!admin.apps.length) {
+      admin.initializeApp({
+        credential: admin.credential.cert(serviceAccount),
+      });
+    }
+    firebaseAdminAuth = admin.auth();
+    firebaseAdminDb = admin.firestore();
+    console.log(`[FIREBASE-ADMIN] Conectado ao projeto ${serviceAccount.project_id}`);
+  } else {
+    console.log('[FIREBASE-ADMIN] Variável FIREBASE_SERVICE_ACCOUNT_JSON não definida (usando fallback padrão do cliente).');
+  }
+} catch (fbAdminErr) {
+  console.warn('[FIREBASE-ADMIN] Erro ao inicializar:', fbAdminErr?.message || fbAdminErr);
+}
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -136,6 +166,170 @@ app.post('/api/auth/check-email-domain', async (req, res) => {
   } catch (err) {
     console.error('Erro check-email-domain:', err);
     return res.json({ valid: true });
+  }
+});
+
+const ALLOWED_RESET_ORIGINS = [
+  'https://meucontrole-hbe8.onrender.com',
+  'https://geste.onrender.com',
+  'http://localhost:5173',
+  'http://localhost:5174',
+  'http://localhost:3000',
+];
+
+// Gera link oficial de redefinição de senha do Firebase apontando direto para a tela GESTE (com login automático)
+app.post('/api/auth/request-password-reset', async (req, res) => {
+  try {
+    const cleanEmail = String(req.body?.email || '').trim().toLowerCase();
+    const rawOrigin = String(req.body?.appOrigin || 'https://meucontrole-hbe8.onrender.com').replace(/\/+$/, '');
+    const safeOrigin = ALLOWED_RESET_ORIGINS.includes(rawOrigin) ? rawOrigin : 'https://meucontrole-hbe8.onrender.com';
+
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(cleanEmail)) {
+      return res.status(400).json({ ok: false, error: 'Informe um endereço de e-mail válido.' });
+    }
+
+    if (!firebaseAdminAuth) {
+      return res.json({ ok: false, fallback: true });
+    }
+
+    const fbLink = await firebaseAdminAuth.generatePasswordResetLink(cleanEmail, {
+      url: `${safeOrigin}/?resetDone=1&email=${encodeURIComponent(cleanEmail)}`,
+    });
+    const parsed = new URL(fbLink);
+    const oobCode = parsed.searchParams.get('oobCode');
+    if (!oobCode) {
+      return res.json({ ok: false, fallback: true });
+    }
+
+    const brandedResetUrl = `${safeOrigin}/?mode=resetPassword&oobCode=${encodeURIComponent(oobCode)}&email=${encodeURIComponent(cleanEmail)}`;
+    return res.json({ ok: true, resetUrl: brandedResetUrl });
+  } catch (err) {
+    console.error('Erro request-password-reset:', err?.code || err?.message || err);
+    if (err?.code === 'auth/user-not-found') {
+      return res.status(404).json({ ok: false, code: 'auth/user-not-found', error: 'Não encontramos nenhuma conta cadastrada com este e-mail.' });
+    }
+    return res.json({ ok: false, fallback: true });
+  }
+});
+
+// Troca segura de e-mail de um cliente — EXCLUSIVA para Administrador autenticado do GESTE Gestão
+app.post('/api/admin/update-customer-email', async (req, res) => {
+  try {
+    const authHeader = String(req.headers.authorization || '');
+    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const { customerUid, oldEmail, newEmail, companyCnpj, sendResetLink } = req.body || {};
+
+    const cleanOld = String(oldEmail || '').trim().toLowerCase();
+    const cleanNew = String(newEmail || '').trim().toLowerCase();
+    if (!cleanNew || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(cleanNew)) {
+      return res.status(400).json({ ok: false, error: 'O novo e-mail informado não é válido.' });
+    }
+    const domain = cleanNew.split('@')[1];
+    if (COMMON_EMAIL_TYPOS[domain]) {
+      return res.status(400).json({ ok: false, error: `Domínio "${domain}" parece incorreto. Você quis dizer "@${COMMON_EMAIL_TYPOS[domain]}"?` });
+    }
+    try {
+      const mx = await dns.promises.resolveMx(domain);
+      if (!mx || mx.length === 0) {
+        return res.status(400).json({ ok: false, error: `O domínio "@${domain}" não possui servidor de e-mail válido.` });
+      }
+    } catch {
+      return res.status(400).json({ ok: false, error: `Não encontramos servidor de e-mail para "@${domain}".` });
+    }
+
+    if (!firebaseAdminAuth || !firebaseAdminDb) {
+      return res.json({ ok: false, fallback: true, error: 'FIREBASE_SERVICE_ACCOUNT_JSON não configurado no servidor.' });
+    }
+    if (!idToken) {
+      return res.status(401).json({ ok: false, error: 'Sessão de administrador não autenticada.' });
+    }
+
+    // 1. Verifica token real do Administrador no Firebase Auth
+    const decoded = await firebaseAdminAuth.verifyIdToken(idToken);
+    const adminEmail = (decoded.email || '').trim().toLowerCase();
+    const adminSnap = await firebaseAdminDb.collection('users').doc(adminEmail).get();
+    if (!adminSnap.exists) {
+      return res.status(403).json({ ok: false, error: 'Permissão negada: usuário não encontrado na equipe.' });
+    }
+    const adminData = adminSnap.data();
+    if (adminData.role !== 'Administrador' || adminData.approved === false) {
+      return res.status(403).json({ ok: false, error: 'Apenas Administradores aprovados podem alterar o e-mail de clientes.' });
+    }
+    const adminCnpjDigits = String(adminData.companyCnpj || '').replace(/\D/g, '');
+    const reqCnpjDigits = String(companyCnpj || adminData.companyCnpj || '').replace(/\D/g, '');
+    if (adminCnpjDigits && reqCnpjDigits && adminCnpjDigits !== reqCnpjDigits) {
+      return res.status(403).json({ ok: false, error: 'Você só pode alterar clientes vinculados à sua própria empresa.' });
+    }
+
+    // 2. Localiza conta no Firebase Auth (por UID ou e-mail antigo)
+    let targetUser = null;
+    if (customerUid) {
+      try { targetUser = await firebaseAdminAuth.getUser(String(customerUid)); } catch {}
+    }
+    if (!targetUser && cleanOld) {
+      try { targetUser = await firebaseAdminAuth.getUserByEmail(cleanOld); } catch {}
+    }
+
+    let authUpdated = false;
+    let resolvedUid = customerUid || targetUser?.uid || '';
+    if (targetUser) {
+      await firebaseAdminAuth.updateUser(targetUser.uid, { email: cleanNew, emailVerified: false });
+      resolvedUid = targetUser.uid;
+      authUpdated = true;
+    }
+
+    // 3. Atualiza Firestore (clientes, customers, lojas/{cnpj}/clientes e deals) + registra auditoria
+    const nowIso = new Date().toISOString();
+    const auditFields = {
+      email: cleanNew,
+      previousEmail: cleanOld || targetUser?.email || '',
+      emailChangedBy: adminEmail,
+      emailChangedAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    if (resolvedUid) {
+      await firebaseAdminDb.collection('clientes').doc(resolvedUid).set(auditFields, { merge: true });
+      await firebaseAdminDb.collection('customers').doc(resolvedUid).set(auditFields, { merge: true });
+      if (adminCnpjDigits) {
+        await firebaseAdminDb.collection('lojas').doc(adminCnpjDigits).collection('clientes').doc(resolvedUid).set(auditFields, { merge: true });
+      }
+    }
+
+    // Atualiza pedidos recentes do cliente com o novo e-mail
+    if (cleanOld && adminData.companyCnpj) {
+      const dealsSnap = await firebaseAdminDb.collection('deals')
+        .where('companyCnpj', '==', adminData.companyCnpj)
+        .where('customerEmail', '==', cleanOld)
+        .get();
+      const batch = firebaseAdminDb.batch();
+      dealsSnap.docs.forEach(d => batch.update(d.ref, { customerEmail: cleanNew }));
+      if (!dealsSnap.empty) await batch.commit();
+    }
+
+    // 4. Opcionalmente gera link direto de criação de nova senha para o novo e-mail
+    let resetUrl = '';
+    if (sendResetLink && authUpdated) {
+      try {
+        const fbLink = await firebaseAdminAuth.generatePasswordResetLink(cleanNew, {
+          url: `https://geste.onrender.com/?resetDone=1&email=${encodeURIComponent(cleanNew)}`,
+        });
+        const oobCode = new URL(fbLink).searchParams.get('oobCode');
+        if (oobCode) {
+          resetUrl = `https://geste.onrender.com/?mode=resetPassword&oobCode=${encodeURIComponent(oobCode)}&email=${encodeURIComponent(cleanNew)}`;
+        }
+      } catch (resetErr) {
+        console.warn('Aviso ao gerar resetUrl pós-troca de e-mail:', resetErr?.message || resetErr);
+      }
+    }
+
+    return res.json({ ok: true, authUpdated, uid: resolvedUid, newEmail: cleanNew, resetUrl });
+  } catch (err) {
+    console.error('Erro update-customer-email:', err);
+    if (err?.code === 'auth/email-already-exists') {
+      return res.status(409).json({ ok: false, error: 'Este novo e-mail já está sendo usado por outra conta.' });
+    }
+    return res.status(500).json({ ok: false, error: err?.message || 'Erro ao atualizar e-mail do cliente.' });
   }
 });
 
@@ -551,7 +745,7 @@ app.get(/.*/, (req, res) => {
 // Self-ping to keep Render free tier alive
 const PING_INTERVAL = 14 * 60 * 1000; // 14 minutes
 setInterval(() => {
-  const url = 'https://cprodutos-controle.onrender.com/ping';
+  const url = 'https://geste.onrender.com/ping';
   fetch(url)
     .then(() => console.log(`[Keep-Alive] Ping sent to ${url}`))
     .catch((err) => console.error(`[Keep-Alive] Error:`, err.message));
