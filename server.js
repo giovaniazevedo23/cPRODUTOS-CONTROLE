@@ -5,7 +5,9 @@ import crypto from 'crypto';
 import dns from 'dns';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import admin from 'firebase-admin';
+import { initializeApp as initFirebaseAdminApp, getApps as getFirebaseAdminApps, cert as firebaseAdminCert } from 'firebase-admin/app';
+import { getAuth as getFirebaseAdminAuth } from 'firebase-admin/auth';
+import { getFirestore as getFirebaseAdminFirestore } from 'firebase-admin/firestore';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -24,13 +26,12 @@ try {
     serviceAccount = JSON.parse(Buffer.from(rawB64, 'base64').toString('utf8'));
   }
   if (serviceAccount && serviceAccount.project_id && serviceAccount.private_key && serviceAccount.client_email) {
-    if (!admin.apps.length) {
-      admin.initializeApp({
-        credential: admin.credential.cert(serviceAccount),
-      });
-    }
-    firebaseAdminAuth = admin.auth();
-    firebaseAdminDb = admin.firestore();
+    serviceAccount.private_key = String(serviceAccount.private_key).replace(/\\n/g, '\n');
+    const fbApp = getFirebaseAdminApps().length
+      ? getFirebaseAdminApps()[0]
+      : initFirebaseAdminApp({ credential: firebaseAdminCert(serviceAccount) });
+    firebaseAdminAuth = getFirebaseAdminAuth(fbApp);
+    firebaseAdminDb = getFirebaseAdminFirestore(fbApp);
     console.log(`[FIREBASE-ADMIN] Conectado ao projeto ${serviceAccount.project_id}`);
   } else {
     console.log('[FIREBASE-ADMIN] Variável FIREBASE_SERVICE_ACCOUNT_JSON não definida (usando fallback padrão do cliente).');
