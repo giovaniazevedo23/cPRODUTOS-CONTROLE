@@ -105,6 +105,16 @@ const makePasswordHint = (pwd) => {
   return `${s.slice(0, 2)}${'*'.repeat(Math.max(6, s.length - 2))}`;
 };
 
+const slugifyStoreName = (raw) => {
+  return String(raw || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 36);
+};
+
 const isValidCpfLocal = (rawCpf) => {
   const cpf = String(rawCpf || '').replace(/\D/g, '');
   if (cpf.length !== 11 || /^(\d)\1{10}$/.test(cpf)) return false;
@@ -263,8 +273,29 @@ function App() {
   }, [otpCooldown]);
   const [urlStoreParam] = useState(() => {
     try {
+      const host = (window.location.hostname || '').toLowerCase();
+      const parts = host.split('.').filter(Boolean);
+      const isHostedPlatform = host.endsWith('onrender.com') || host.endsWith('firebaseapp.com') || host.endsWith('web.app') || host === 'localhost' || /^\d+\.\d+\.\d+\.\d+$/.test(host);
+      if (!isHostedPlatform && parts.length >= 3) {
+        const sub = parts[0];
+        if (sub && !['www', 'app', 'loja', 'gestao', 'admin'].includes(sub)) {
+          sessionStorage.setItem('geste_loja_locked_slug', sub);
+          return sub;
+        }
+      }
+      const pathMatch = (window.location.pathname || '').match(/^\/(?:loja|empresa)\/([a-zA-Z0-9_-]+)/i);
+      if (pathMatch && pathMatch[1]) {
+        const found = pathMatch[1].toLowerCase();
+        sessionStorage.setItem('geste_loja_locked_slug', found);
+        return found;
+      }
       const p = new URLSearchParams(window.location.search);
-      return (p.get('loja') || p.get('empresa') || '').trim();
+      const qVal = (p.get('loja') || p.get('empresa') || p.get('store') || '').trim().toLowerCase();
+      if (qVal) {
+        sessionStorage.setItem('geste_loja_locked_slug', qVal);
+        return qVal;
+      }
+      return (sessionStorage.getItem('geste_loja_locked_slug') || '').trim().toLowerCase();
     } catch {
       return '';
     }
@@ -915,15 +946,18 @@ function App() {
     });
   };
 
-  // Vincula automaticamente a empresa quando vem na URL (?loja=CNPJ) ou há apenas 1 loja ativa
+  // Vincula automaticamente a loja quando vem por subdomínio (minhaloja.geste.com.br), /loja/slug ou ?loja=slug
   const resolvedCompanyFromUrl = (() => {
     if (!companies || companies.length === 0) return null;
     if (urlStoreParam) {
       const cleanParam = urlStoreParam.replace(/\D/g, '');
+      const paramLower = urlStoreParam.toLowerCase();
       const matched = companies.find(c =>
-        (c.cnpj || '').replace(/\D/g, '') === cleanParam ||
-        (c.id || '').toLowerCase() === urlStoreParam.toLowerCase() ||
-        (c.name || '').toLowerCase() === urlStoreParam.toLowerCase()
+        (c.slug && c.slug.toLowerCase() === paramLower) ||
+        slugifyStoreName(c.name) === paramLower ||
+        (cleanParam && (c.cnpj || '').replace(/\D/g, '') === cleanParam) ||
+        (c.id || '').toLowerCase() === paramLower ||
+        (c.name || '').toLowerCase() === paramLower
       );
       if (matched) return matched;
     }
@@ -932,10 +966,16 @@ function App() {
   })();
 
   useEffect(() => {
-    if (resolvedCompanyFromUrl && !loginForm.cnpj) {
-      setLoginForm(prev => ({ ...prev, cnpj: resolvedCompanyFromUrl.cnpj }));
+    if (resolvedCompanyFromUrl) {
+      if (loginForm.cnpj !== resolvedCompanyFromUrl.cnpj) {
+        setLoginForm(prev => ({ ...prev, cnpj: resolvedCompanyFromUrl.cnpj }));
+      }
+      // Se o cliente já estava logado e abriu o link exclusivo de outra loja (ex: bio do Instagram), muda direto para ela
+      if (urlStoreParam && customerInfo && customerInfo.cnpj !== resolvedCompanyFromUrl.cnpj) {
+        setCustomerInfo(prev => (prev ? { ...prev, cnpj: resolvedCompanyFromUrl.cnpj } : prev));
+      }
     }
-  }, [resolvedCompanyFromUrl]);
+  }, [resolvedCompanyFromUrl?.cnpj, urlStoreParam]);
 
   // Detecta link de redefinição de senha (/#/redefinir-senha?oobCode=... ou /?mode=resetPassword&oobCode=...) ou retorno (?resetDone=1)
   useEffect(() => {
