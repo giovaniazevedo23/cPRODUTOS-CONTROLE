@@ -2519,10 +2519,13 @@ function App() {
           payerPayload.identification = { type: 'CPF', encryptedCpf: activeCust.cpfEncrypted };
         }
 
+        const storeCnpj = activeCust?.cnpj || customerInfo?.cnpj || cart?.[0]?.companyCnpj || '';
         const response = await fetch('/mp-api/v1/payments', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
+            'X-Company-Cnpj': storeCnpj,
+            'X-Payment-Scope': 'store_sale',
             'X-Idempotency-Key': `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
           },
           body: JSON.stringify({
@@ -2543,11 +2546,12 @@ function App() {
             id: data.id,
             qrCode: transData.qr_code,
             qrCodeBase64: transData.qr_code_base64,
-            total: total
+            total: total,
+            companyCnpj: storeCnpj
           });
         } else if (response.status === 503) {
           alert(
-            'PIX temporariamente indisponível: a chave MP_ACCESS_TOKEN do Mercado Pago ainda não foi configurada nas variáveis de ambiente do servidor Render.'
+            'PIX temporariamente indisponível nesta loja. Tente novamente em instantes ou fale com o atendimento da loja.'
           );
         } else {
           const causeMsg = Array.isArray(data.cause) && data.cause[0]?.description ? ` (${data.cause[0].description})` : '';
@@ -2555,7 +2559,7 @@ function App() {
         }
       } catch (err) {
         console.error(err);
-        alert('Erro ao conectar com o Mercado Pago. Verifique sua internet e tente novamente.');
+        alert('Erro ao conectar com o gateway de pagamento. Verifique sua internet e tente novamente.');
       }
       setIsPixLoading(false);
     } else {
@@ -2566,9 +2570,18 @@ function App() {
   useEffect(() => {
     let intervalId;
     if (pixPayment && pixPayment.id) {
+      const pollCnpj = pixPayment.companyCnpj || customerInfo?.cnpj || '';
       intervalId = setInterval(async () => {
         try {
-          const res = await fetch(`/mp-api/v1/payments/${pixPayment.id}`);
+          const res = await fetch(
+            `/mp-api/v1/payments/${pixPayment.id}?paymentScope=store_sale&companyCnpj=${encodeURIComponent(pollCnpj)}`,
+            {
+              headers: {
+                'X-Company-Cnpj': pollCnpj,
+                'X-Payment-Scope': 'store_sale'
+              }
+            }
+          );
           const data = await res.json();
           if (data.status === 'approved') {
             clearInterval(intervalId);
@@ -2588,6 +2601,13 @@ function App() {
   }, [pixPayment]);
 
   const MP_PUBLIC_KEY = 'APP_USR-d3ac1069-b68c-4bc9-ac8a-45c9993f0e84';
+  const activeStoreCnpj = customerInfo?.cnpj || cart?.[0]?.companyCnpj || '';
+  const activeStoreCompany = companies.find(
+    c => (c.cnpj || '').replace(/\D/g, '') === String(activeStoreCnpj).replace(/\D/g, '')
+  ) || null;
+  const effectiveMpPublicKey = (activeStoreCompany?.mpConfigured && activeStoreCompany?.mpPublicKey)
+    ? activeStoreCompany.mpPublicKey
+    : MP_PUBLIC_KEY;
 
   useEffect(() => {
     if (!showMpCardForm) {
@@ -2609,7 +2629,7 @@ function App() {
       const maxPriceItem = cart.reduce((max, c) => c.price > max ? c.price : max, 0);
       const couponDiscountAmt = appliedCoupon ? (maxPriceItem * appliedCoupon.discount / 100) : 0;
       const total = subtotal - couponDiscountAmt;
-      const mp = new window.MercadoPago(MP_PUBLIC_KEY, { locale: 'pt-BR' });
+      const mp = new window.MercadoPago(effectiveMpPublicKey, { locale: 'pt-BR' });
 
       const form = mp.cardForm({
         amount: total.toLocaleString('pt-BR', {minimumFractionDigits: 2, maximumFractionDigits: 2}),
@@ -2645,6 +2665,8 @@ function App() {
                 method: 'POST',
                 headers: {
                   'Content-Type': 'application/json',
+                  'X-Company-Cnpj': activeStoreCnpj,
+                  'X-Payment-Scope': 'store_sale',
                   'X-Idempotency-Key': Date.now().toString()
                 },
                 body: JSON.stringify({
@@ -2694,7 +2716,7 @@ function App() {
         mpCardFormRef.current = null;
       }
     };
-  }, [showMpCardForm]);
+  }, [showMpCardForm, effectiveMpPublicKey, activeStoreCnpj]);
 
   useEffect(() => {
     if (appliedCoupon && appliedCoupon.minPurchaseValue) {

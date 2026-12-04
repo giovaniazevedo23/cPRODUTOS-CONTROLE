@@ -338,6 +338,229 @@ app.post('/api/admin/update-customer-email', async (req, res) => {
   }
 });
 
+// =========================================================================
+// COFRE MULTI-TENANT DE RECEBIMENTOS POR LOJA (Mercado Pago por Empresa)
+// Access Token fica criptografado (AES-256-GCM) em company_payment_secrets/{cnpj}
+// (bloqueado para clientes via firestore.rules — leitura exclusiva no servidor)
+// =========================================================================
+const storeMpTokenCache = new Map();
+const STORE_MP_CACHE_TTL_MS = 30 * 1000;
+
+async function verifyStoreAdminRequest(req, requestedCnpj) {
+  if (!firebaseAdminAuth || !firebaseAdminDb) {
+    const err = new Error('Servidor sem credencial administrativa do Firebase configurada (FIREBASE_SERVICE_ACCOUNT_JSON).');
+    err.status = 503;
+    throw err;
+  }
+  const authHeader = String(req.headers.authorization || '');
+  const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  if (!idToken) {
+    const err = new Error('Sessão de administrador não autenticada. Faça login novamente.');
+    err.status = 401;
+    throw err;
+  }
+  const decoded = await firebaseAdminAuth.verifyIdToken(idToken);
+  const adminEmail = String(decoded.email || '').trim().toLowerCase();
+  const adminSnap = await firebaseAdminDb.collection('users').doc(adminEmail).get();
+  if (!adminSnap.exists) {
+    const err = new Error('Permissão negada: usuário não encontrado na equipe.');
+    err.status = 403;
+    throw err;
+  }
+  const adminData = adminSnap.data() || {};
+  if (adminData.role !== 'Administrador' || adminData.approved === false) {
+    const err = new Error('Apenas Administradores aprovados podem configurar a conta de recebimento da loja.');
+    err.status = 403;
+    throw err;
+  }
+  const adminCnpjDigits = String(adminData.companyCnpj || '').replace(/\D/g, '');
+  const reqCnpjDigits = String(requestedCnpj || adminData.companyCnpj || '').replace(/\D/g, '');
+  if (!reqCnpjDigits) {
+    const err = new Error('CNPJ da empresa não identificado.');
+    err.status = 400;
+    throw err;
+  }
+  if (adminCnpjDigits && adminCnpjDigits !== reqCnpjDigits) {
+    const err = new Error('Você só pode configurar a conta bancária da sua própria empresa.');
+    err.status = 403;
+    throw err;
+  }
+  return {
+    adminEmail,
+    adminData,
+    cnpjDigits: reqCnpjDigits,
+    formattedCnpj: String(adminData.companyCnpj || requestedCnpj || reqCnpjDigits),
+  };
+}
+
+async function updateCompanyPublicPaymentFields(cnpjDigits, fields) {
+  if (!firebaseAdminDb || !cnpjDigits) return;
+  const companiesSnap = await firebaseAdminDb.collection('companies').get();
+  const matchedRefs = [];
+  companiesSnap.docs.forEach((d) => {
+    const data = d.data() || {};
+    const docCnpjDigits = String(data.cnpj || '').replace(/\D/g, '');
+    if (d.id === cnpjDigits || docCnpjDigits === cnpjDigits) {
+      matchedRefs.push(d.ref);
+    }
+  });
+  if (matchedRefs.length === 0) {
+    matchedRefs.push(firebaseAdminDb.collection('companies').doc(cnpjDigits));
+  }
+  const batch = firebaseAdminDb.batch();
+  matchedRefs.forEach((ref) => batch.set(ref, fields, { merge: true }));
+  await batch.commit();
+}
+
+async function resolveStoreMpToken(companyCnpj, paymentScope) {
+  const scope = String(paymentScope || '').trim().toLowerCase();
+  if (scope === 'platform_plan') {
+    return { token: MP_ACCESS_TOKEN, source: 'platform' };
+  }
+  const cnpjDigits = String(companyCnpj || '').replace(/\D/g, '');
+  if (!cnpjDigits || !firebaseAdminDb) {
+    return { token: MP_ACCESS_TOKEN, source: 'platform' };
+  }
+  const cached = storeMpTokenCache.get(cnpjDigits);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.token
+      ? { token: cached.token, source: 'store', cnpjDigits }
+      : { token: MP_ACCESS_TOKEN, source: 'platform', cnpjDigits };
+  }
+  try {
+    const snap = await firebaseAdminDb.collection('company_payment_secrets').doc(cnpjDigits).get();
+    if (snap.exists) {
+      const data = snap.data() || {};
+      const decrypted = decryptSensitive(data.mpAccessTokenEncrypted || '');
+      if (decrypted) {
+        storeMpTokenCache.set(cnpjDigits, { token: decrypted, expiresAt: Date.now() + STORE_MP_CACHE_TTL_MS });
+        return { token: decrypted, source: 'store', cnpjDigits };
+      }
+    }
+    storeMpTokenCache.set(cnpjDigits, { token: '', expiresAt: Date.now() + STORE_MP_CACHE_TTL_MS });
+  } catch (err) {
+    console.warn(`[PAYMENTS] Falha ao consultar cofre da loja ${cnpjDigits}:`, err?.message || err);
+  }
+  return { token: MP_ACCESS_TOKEN, source: 'platform', cnpjDigits };
+}
+
+app.post('/api/admin/save-store-payment-config', async (req, res) => {
+  try {
+    const { companyCnpj, mpPublicKey, mpAccessToken } = req.body || {};
+    const { adminEmail, cnpjDigits, formattedCnpj } = await verifyStoreAdminRequest(req, companyCnpj);
+
+    const cleanPublicKey = String(mpPublicKey || '').trim();
+    const cleanAccessToken = String(mpAccessToken || '').trim();
+
+    if (!cleanPublicKey || !/^(APP_USR|TEST)-/i.test(cleanPublicKey) || cleanPublicKey.length < 15) {
+      return res.status(400).json({
+        ok: false,
+        error: 'Public Key inválida. Ela deve começar com "APP_USR-" (Produção) ou "TEST-" (Teste).'
+      });
+    }
+    if (!cleanAccessToken || !/^(APP_USR|TEST)-/i.test(cleanAccessToken) || cleanAccessToken.length < 20) {
+      return res.status(400).json({
+        ok: false,
+        error: 'Access Token inválido. Ele deve começar com "APP_USR-" (Produção) ou "TEST-" (Teste).'
+      });
+    }
+
+    // Validação em tempo real na API oficial do Mercado Pago
+    const mpCheckResp = await fetch('https://api.mercadopago.com/users/me', {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${cleanAccessToken}` },
+    });
+    const mpCheckText = await mpCheckResp.text();
+    let mpUser = {};
+    try { mpUser = JSON.parse(mpCheckText); } catch {}
+
+    if (!mpCheckResp.ok || !mpUser?.id) {
+      return res.status(400).json({
+        ok: false,
+        error: 'O Mercado Pago recusou este Access Token. Verifique se você copiou a credencial de Produção corretamente e tente novamente.'
+      });
+    }
+
+    const accountHolder =
+      [mpUser.first_name, mpUser.last_name].filter(Boolean).join(' ').trim() ||
+      mpUser.nickname ||
+      mpUser.email ||
+      `Conta MP #${mpUser.id}`;
+    const isSandbox = cleanAccessToken.toUpperCase().startsWith('TEST-') || cleanPublicKey.toUpperCase().startsWith('TEST-');
+    const tokenHint = `${cleanAccessToken.slice(0, 12)}••••${cleanAccessToken.slice(-4)}`;
+    const nowIso = new Date().toISOString();
+
+    await firebaseAdminDb.collection('company_payment_secrets').doc(cnpjDigits).set({
+      companyCnpj: formattedCnpj,
+      cnpjDigits,
+      mpAccessTokenEncrypted: encryptSensitive(cleanAccessToken),
+      mpPublicKey: cleanPublicKey,
+      mpAccountHolder: accountHolder,
+      mpUserId: String(mpUser.id || ''),
+      mpEmail: String(mpUser.email || ''),
+      mpIsSandbox: isSandbox,
+      updatedAt: nowIso,
+      updatedBy: adminEmail,
+    }, { merge: true });
+
+    await updateCompanyPublicPaymentFields(cnpjDigits, {
+      mpPublicKey: cleanPublicKey,
+      mpConfigured: true,
+      mpAccountHolder: accountHolder,
+      mpTokenHint: tokenHint,
+      mpIsSandbox: isSandbox,
+      mpUpdatedAt: nowIso,
+      mpUpdatedBy: adminEmail,
+    });
+
+    storeMpTokenCache.delete(cnpjDigits);
+
+    return res.json({
+      ok: true,
+      mpConfigured: true,
+      mpPublicKey: cleanPublicKey,
+      mpAccountHolder: accountHolder,
+      mpTokenHint: tokenHint,
+      mpIsSandbox: isSandbox,
+      mpUpdatedAt: nowIso,
+    });
+  } catch (err) {
+    console.error('Erro save-store-payment-config:', err);
+    return res.status(err?.status || 500).json({
+      ok: false,
+      error: err?.message || 'Erro ao salvar credenciais de recebimento da loja.'
+    });
+  }
+});
+
+app.post('/api/admin/remove-store-payment-config', async (req, res) => {
+  try {
+    const { companyCnpj } = req.body || {};
+    const { adminEmail, cnpjDigits } = await verifyStoreAdminRequest(req, companyCnpj);
+    const nowIso = new Date().toISOString();
+
+    await firebaseAdminDb.collection('company_payment_secrets').doc(cnpjDigits).delete();
+    await updateCompanyPublicPaymentFields(cnpjDigits, {
+      mpPublicKey: '',
+      mpConfigured: false,
+      mpAccountHolder: '',
+      mpTokenHint: '',
+      mpIsSandbox: false,
+      mpUpdatedAt: nowIso,
+      mpUpdatedBy: adminEmail,
+    });
+    storeMpTokenCache.delete(cnpjDigits);
+
+    return res.json({ ok: true, mpConfigured: false });
+  } catch (err) {
+    console.error('Erro remove-store-payment-config:', err);
+    return res.status(err?.status || 500).json({
+      ok: false,
+      error: err?.message || 'Erro ao desconectar conta de recebimento da loja.'
+    });
+  }
+});
+
 // Endpoint seguro de criptografia AES-256-GCM para CPF (chave fica 100% no servidor)
 app.post('/api/security/encrypt-cpf', (req, res) => {
   try {
@@ -644,22 +867,39 @@ app.post('/api/infinitepay-webhook', (req, res) => {
   }
 });
 
-// Proxy seguro para Mercado Pago (injeta o Access Token apenas no servidor)
+// Proxy seguro para Mercado Pago multi-loja (injeta o Access Token da loja ou da plataforma apenas no servidor)
 app.use('/mp-api', async (req, res) => {
-  if (!MP_ACCESS_TOKEN) {
-    return res.status(503).json({
-      message: 'Pagamento temporariamente indisponível: configure MP_ACCESS_TOKEN no servidor Render.'
-    });
-  }
-
-  const targetUrl = 'https://api.mercadopago.com' + req.url;
-
   try {
+    const paymentScope =
+      req.headers['x-payment-scope'] ||
+      req.query?.paymentScope ||
+      req.body?.paymentScope ||
+      '';
+    const companyCnpj =
+      req.headers['x-company-cnpj'] ||
+      req.query?.companyCnpj ||
+      req.body?.companyCnpj ||
+      req.body?.metadata?.company_cnpj ||
+      '';
+
+    const { token: activeAccessToken } = await resolveStoreMpToken(companyCnpj, paymentScope);
+    if (!activeAccessToken) {
+      return res.status(503).json({
+        message: 'Pagamento temporariamente indisponível: configure a conta Mercado Pago da loja em Sistema > Recebimentos ou MP_ACCESS_TOKEN no servidor.'
+      });
+    }
+
+    // Remove parâmetros internos de roteamento antes de encaminhar à API do Mercado Pago
+    const upstreamUrlObj = new URL('https://api.mercadopago.com' + req.url);
+    upstreamUrlObj.searchParams.delete('companyCnpj');
+    upstreamUrlObj.searchParams.delete('paymentScope');
+    const targetUrl = upstreamUrlObj.toString();
+
     const fetchOptions = {
       method: req.method,
       headers: {
         'Content-Type': req.headers['content-type'] || 'application/json',
-        'Authorization': `Bearer ${MP_ACCESS_TOKEN}`,
+        'Authorization': `Bearer ${activeAccessToken}`,
       }
     };
 
@@ -669,6 +909,10 @@ app.use('/mp-api', async (req, res) => {
 
     if (req.method !== 'GET' && req.method !== 'HEAD') {
       const payload = req.body && typeof req.body === 'object' ? JSON.parse(JSON.stringify(req.body)) : req.body;
+      if (payload && typeof payload === 'object') {
+        delete payload.companyCnpj;
+        delete payload.paymentScope;
+      }
       // Descriptografa CPF protegido em RAM apenas no servidor para envio seguro ao Mercado Pago (PIX/Cartão)
       if (payload?.payer?.identification?.encryptedCpf) {
         const plainCpf = decryptSensitive(payload.payer.identification.encryptedCpf);
