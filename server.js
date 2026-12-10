@@ -88,6 +88,22 @@ function maskCpf(rawCpf) {
   return `***.${digits.slice(3, 6)}.${digits.slice(6, 9)}-**`;
 }
 
+function maskPhone(rawPhone) {
+  const digits = String(rawPhone || '').replace(/\D/g, '');
+  if (digits.length < 8) return '(**) ****-****';
+  const ddd = digits.length >= 10 ? digits.slice(0, 2) : '**';
+  const last4 = digits.slice(-4);
+  return `(${ddd}) *****-${last4}`;
+}
+
+function maskAddress(rawAddr, city = '', state = '') {
+  const cityState = [city, state].filter(Boolean).join(' - ').trim();
+  if (cityState) return `Endereço protegido (${cityState})`;
+  const clean = String(rawAddr || '').trim();
+  if (!clean) return '';
+  return `${clean.slice(0, 8)}••• (protegido)`;
+}
+
 function encryptSensitive(plainText) {
   const iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv('aes-256-gcm', ENCRYPTION_KEY, iv);
@@ -111,12 +127,99 @@ function decryptSensitive(payload) {
   }
 }
 
+// =========================================================================
+// CRIPTOGRAFIA EM CAMADAS / PARTES (ENVELOPE ENCRYPTION AES-256-GCM + HKDF)
+// Parte 1: DEK aleatória única de 256 bits por cliente criptografa os dados
+// Parte 2: KEK derivada via HKDF-SHA256(MASTER + CNPJ) envelopa a DEK
+// Armazenamento físico dividido em 2 coleções privadas independentes:
+//   - customer_pii_vault/{uid}   (ciphertext + iv + authTag)
+//   - customer_key_shards/{uid}  (DEK envelopada com KEK da empresa)
+// =========================================================================
+function deriveTenantKek(companyCnpj) {
+  const salt = `geste-tenant-${String(companyCnpj || 'global').replace(/\D/g, '') || 'global'}`;
+  return Buffer.from(crypto.hkdfSync('sha256', ENCRYPTION_KEY, salt, 'geste-pii-vault-v2', 32));
+}
+
+function sealSplitEnvelope(plainObj, companyCnpj) {
+  const dek = crypto.randomBytes(32);
+  const dataIv = crypto.randomBytes(12);
+  const dataCipher = crypto.createCipheriv('aes-256-gcm', dek, dataIv);
+  const plainJson = JSON.stringify(plainObj || {});
+  const dataEncrypted = Buffer.concat([dataCipher.update(plainJson, 'utf8'), dataCipher.final()]);
+  const dataAuthTag = dataCipher.getAuthTag();
+
+  const kek = deriveTenantKek(companyCnpj);
+  const keyIv = crypto.randomBytes(12);
+  const keyCipher = crypto.createCipheriv('aes-256-gcm', kek, keyIv);
+  const wrappedDek = Buffer.concat([keyCipher.update(dek), keyCipher.final()]);
+  const keyAuthTag = keyCipher.getAuthTag();
+
+  // Zera buffers sensíveis em memória
+  dek.fill(0);
+  kek.fill(0);
+
+  return {
+    vaultBlob: {
+      alg: 'AES-256-GCM',
+      v: 2,
+      iv: dataIv.toString('base64'),
+      tag: dataAuthTag.toString('base64'),
+      ct: dataEncrypted.toString('base64'),
+    },
+    keyShard: {
+      alg: 'HKDF-SHA256+AES-256-GCM',
+      v: 2,
+      iv: keyIv.toString('base64'),
+      tag: keyAuthTag.toString('base64'),
+      wrappedDek: wrappedDek.toString('base64'),
+    }
+  };
+}
+
+function unsealSplitEnvelope(vaultBlob, keyShard, companyCnpj) {
+  try {
+    if (!vaultBlob?.ct || !vaultBlob?.iv || !vaultBlob?.tag || !keyShard?.wrappedDek || !keyShard?.iv || !keyShard?.tag) {
+      return null;
+    }
+    const kek = deriveTenantKek(companyCnpj);
+    const keyDecipher = crypto.createDecipheriv('aes-256-gcm', kek, Buffer.from(keyShard.iv, 'base64'));
+    keyDecipher.setAuthTag(Buffer.from(keyShard.tag, 'base64'));
+    const dek = Buffer.concat([
+      keyDecipher.update(Buffer.from(keyShard.wrappedDek, 'base64')),
+      keyDecipher.final()
+    ]);
+
+    const dataDecipher = crypto.createDecipheriv('aes-256-gcm', dek, Buffer.from(vaultBlob.iv, 'base64'));
+    dataDecipher.setAuthTag(Buffer.from(vaultBlob.tag, 'base64'));
+    const plainJson = Buffer.concat([
+      dataDecipher.update(Buffer.from(vaultBlob.ct, 'base64')),
+      dataDecipher.final()
+    ]).toString('utf8');
+
+    dek.fill(0);
+    kek.fill(0);
+    return JSON.parse(plainJson);
+  } catch {
+    return null;
+  }
+}
+
 function hashSensitive(plainText) {
   return crypto.createHmac('sha256', ENCRYPTION_KEY).update(String(plainText)).digest('hex');
 }
 
-// Forçar HTTPS em produção (Render / domínio próprio)
+// Remove cabeçalho X-Powered-By para não expor versão do framework
+app.disable('x-powered-by');
+
+// Cabeçalhos de segurança HTTP (HSTS, anti-sniff, anti-clickjacking, privacidade de referrer)
 app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Permissions-Policy', 'geolocation=(), microphone=(), camera=()');
+  if (process.env.NODE_ENV === 'production') {
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  }
   const proto = req.headers['x-forwarded-proto'];
   if (proto && proto !== 'https' && process.env.NODE_ENV === 'production') {
     return res.redirect(301, `https://${req.headers.host}${req.url}`);
@@ -124,8 +227,63 @@ app.use((req, res, next) => {
   next();
 });
 
-app.use(cors());
-app.use(express.json());
+// CORS restrito aos domínios oficiais da plataforma GESTE (bloqueia origens externas não autorizadas)
+const isAllowedOrigin = (origin) => {
+  if (!origin) return true; // Apps Android nativos, webhooks servidor-servidor e Google Apps Script
+  try {
+    const parsed = new URL(origin);
+    const host = parsed.hostname.toLowerCase();
+    return (
+      host === 'geste.app.br' ||
+      host.endsWith('.geste.app.br') ||
+      host === 'geste.onrender.com' ||
+      host === 'meucontrole-hbe8.onrender.com' ||
+      host === 'localhost' ||
+      host === '127.0.0.1'
+    );
+  } catch {
+    return false;
+  }
+};
+
+app.use(cors({
+  origin: (origin, callback) => {
+    if (isAllowedOrigin(origin)) return callback(null, true);
+    return callback(new Error('Origem bloqueada pela política de segurança CORS.'));
+  },
+  credentials: true,
+}));
+app.use(express.json({ limit: '2mb' }));
+
+// Rate Limiting em memória contra ataques de força bruta, bots e raspagem de dados
+function createRateLimiter({ windowMs = 60 * 1000, max = 60, message = 'Muitas requisições. Aguarde um instante e tente novamente.' } = {}) {
+  const hits = new Map();
+  return (req, res, next) => {
+    const ip = String(req.headers['cf-connecting-ip'] || req.headers['x-forwarded-for'] || req.ip || 'unknown').split(',')[0].trim();
+    const now = Date.now();
+    const rec = hits.get(ip);
+    if (!rec || rec.resetAt <= now) {
+      hits.set(ip, { count: 1, resetAt: now + windowMs });
+      if (hits.size > 5000) {
+        for (const [k, v] of hits.entries()) {
+          if (v.resetAt <= now) hits.delete(k);
+        }
+      }
+      return next();
+    }
+    rec.count += 1;
+    if (rec.count > max) {
+      return res.status(429).json({ ok: false, error: message });
+    }
+    return next();
+  };
+}
+
+app.use('/api/auth', createRateLimiter({ windowMs: 60 * 1000, max: 35 }));
+app.use('/api/security', createRateLimiter({ windowMs: 60 * 1000, max: 45 }));
+app.use('/api/admin', createRateLimiter({ windowMs: 60 * 1000, max: 50 }));
+app.use('/api/sheets', createRateLimiter({ windowMs: 60 * 1000, max: 20 }));
+app.use('/mp-api', createRateLimiter({ windowMs: 60 * 1000, max: 120 }));
 
 const COMMON_EMAIL_TYPOS = {
   'gmial.com': 'gmail.com',
@@ -578,6 +736,295 @@ app.post('/api/security/encrypt-cpf', (req, res) => {
   } catch (err) {
     console.error('Erro ao criptografar CPF:', err);
     return res.status(500).json({ error: 'Erro interno ao proteger os dados.' });
+  }
+});
+
+// =========================================================================
+// COFRE DE DADOS PESSOAIS EM CAMADAS (LGPD — CRIPTOGRAFIA DIVIDIDA EM 2 PARTES)
+// =========================================================================
+app.post('/api/security/seal-customer-pii', async (req, res) => {
+  try {
+    if (!firebaseAdminAuth || !firebaseAdminDb) {
+      return res.status(503).json({ ok: false, error: 'Serviço administrativo indisponível no momento.' });
+    }
+    const authHeader = String(req.headers.authorization || '');
+    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    if (!idToken) {
+      return res.status(401).json({ ok: false, error: 'Sessão não autenticada.' });
+    }
+
+    const decoded = await firebaseAdminAuth.verifyIdToken(idToken);
+    const requesterUid = decoded.uid;
+    const requesterEmail = String(decoded.email || '').trim().toLowerCase();
+    const {
+      targetUid,
+      companyCnpj,
+      cpf,
+      phone,
+      address,
+      neighborhood,
+      city,
+      state,
+      zip,
+      email,
+    } = req.body || {};
+
+    const finalUid = String(targetUid || requesterUid || '').trim();
+    if (!finalUid) {
+      return res.status(400).json({ ok: false, error: 'Identificador do cliente ausente.' });
+    }
+
+    // Só o próprio cliente OU um membro aprovado da equipe daquela empresa pode selar o cofre
+    if (finalUid !== requesterUid) {
+      const staffSnap = await firebaseAdminDb.collection('users').doc(requesterEmail).get();
+      const staffData = staffSnap.exists ? (staffSnap.data() || {}) : null;
+      if (!staffData || staffData.approved === false) {
+        return res.status(403).json({ ok: false, error: 'Permissão negada para proteger dados de outro usuário.' });
+      }
+    }
+
+    const cnpjDigits = String(companyCnpj || '').replace(/\D/g, '');
+    const cpfDigits = String(cpf || '').replace(/\D/g, '');
+    const formattedCpf = cpfDigits.length === 11
+      ? cpfDigits.replace(/(\d{3})(\d{3})(\d{3})(\d{2})/, '$1.$2.$3-$4')
+      : '';
+
+    const sensitiveBundle = {
+      cpf: formattedCpf,
+      phone: String(phone || '').trim(),
+      email: String(email || requesterEmail || '').trim().toLowerCase(),
+      address: String(address || '').trim(),
+      neighborhood: String(neighborhood || '').trim(),
+      city: String(city || '').trim(),
+      state: String(state || '').trim(),
+      zip: String(zip || '').trim(),
+    };
+
+    const { vaultBlob, keyShard } = sealSplitEnvelope(sensitiveBundle, cnpjDigits);
+    const nowIso = new Date().toISOString();
+
+    // Grava em 2 coleções físicas separadas (ambas bloqueadas em firestore.rules)
+    const batch = firebaseAdminDb.batch();
+    batch.set(firebaseAdminDb.collection('customer_pii_vault').doc(finalUid), {
+      uid: finalUid,
+      companyCnpj: String(companyCnpj || ''),
+      cnpjDigits,
+      ...vaultBlob,
+      updatedAt: nowIso,
+    }, { merge: true });
+    batch.set(firebaseAdminDb.collection('customer_key_shards').doc(finalUid), {
+      uid: finalUid,
+      cnpjDigits,
+      ...keyShard,
+      updatedAt: nowIso,
+    }, { merge: true });
+    await batch.commit();
+
+    return res.json({
+      ok: true,
+      piiSealed: true,
+      cpfMasked: formattedCpf ? maskCpf(cpfDigits) : undefined,
+      phoneMasked: sensitiveBundle.phone ? maskPhone(sensitiveBundle.phone) : undefined,
+      addressMasked: maskAddress(sensitiveBundle.address, sensitiveBundle.city, sensitiveBundle.state),
+    });
+  } catch (err) {
+    console.error('Erro seal-customer-pii:', err);
+    return res.status(500).json({ ok: false, error: 'Falha ao selar dados no cofre criptografado.' });
+  }
+});
+
+// Revelação sob demanda (auditada) dos dados do cofre — exclusiva para Administrador / Subadministrador da empresa
+app.post('/api/admin/reveal-customer-pii', async (req, res) => {
+  try {
+    if (!firebaseAdminAuth || !firebaseAdminDb) {
+      return res.status(503).json({ ok: false, error: 'Serviço administrativo indisponível.' });
+    }
+    const authHeader = String(req.headers.authorization || '');
+    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    if (!idToken) {
+      return res.status(401).json({ ok: false, error: 'Sessão de gestor não autenticada.' });
+    }
+
+    const decoded = await firebaseAdminAuth.verifyIdToken(idToken);
+    const managerEmail = String(decoded.email || '').trim().toLowerCase();
+    const staffSnap = await firebaseAdminDb.collection('users').doc(managerEmail).get();
+    if (!staffSnap.exists) {
+      return res.status(403).json({ ok: false, error: 'Usuário não autorizado.' });
+    }
+    const staffData = staffSnap.data() || {};
+    const isManager = staffData.role === 'Administrador' || staffData.role === 'Subadministrador';
+    if (!isManager || staffData.approved === false) {
+      return res.status(403).json({ ok: false, error: 'Apenas Administradores ou Subadministradores aprovados podem revelar dados do cofre.' });
+    }
+
+    const targetUid = String(req.body?.customerUid || '').trim();
+    if (!targetUid) {
+      return res.status(400).json({ ok: false, error: 'Cliente não identificado.' });
+    }
+
+    const [vaultSnap, shardSnap] = await Promise.all([
+      firebaseAdminDb.collection('customer_pii_vault').doc(targetUid).get(),
+      firebaseAdminDb.collection('customer_key_shards').doc(targetUid).get(),
+    ]);
+
+    if (!vaultSnap.exists || !shardSnap.exists) {
+      return res.status(404).json({ ok: false, error: 'Este cliente ainda não possui registro selado no cofre em camadas.' });
+    }
+
+    const vaultData = vaultSnap.data() || {};
+    const shardData = shardSnap.data() || {};
+    const managerCnpjDigits = String(staffData.companyCnpj || '').replace(/\D/g, '');
+    const vaultCnpjDigits = String(vaultData.cnpjDigits || vaultData.companyCnpj || '').replace(/\D/g, '');
+    if (managerCnpjDigits && vaultCnpjDigits && managerCnpjDigits !== vaultCnpjDigits) {
+      return res.status(403).json({ ok: false, error: 'Acesso negado: este cliente pertence a outra empresa.' });
+    }
+
+    const decrypted = unsealSplitEnvelope(vaultData, shardData, vaultCnpjDigits);
+    if (!decrypted) {
+      return res.status(500).json({ ok: false, error: 'Falha ao validar integridade criptográfica do cofre.' });
+    }
+
+    // Registra log imutável de auditoria LGPD (quem revelou, quando e qual cliente)
+    try {
+      await firebaseAdminDb.collection('security_audit_logs').add({
+        action: 'REVEAL_CUSTOMER_PII',
+        actorEmail: managerEmail,
+        actorRole: staffData.role,
+        companyCnpj: staffData.companyCnpj || '',
+        targetCustomerUid: targetUid,
+        at: new Date().toISOString(),
+      });
+    } catch {}
+
+    return res.json({ ok: true, data: decrypted });
+  } catch (err) {
+    console.error('Erro reveal-customer-pii:', err);
+    return res.status(500).json({ ok: false, error: 'Erro ao revelar dados protegidos.' });
+  }
+});
+
+// =========================================================================
+// SINCRONIZAÇÃO SEGURA PARA GOOGLE SHEETS (SUBSTITUI LEITURA ANÔNIMA 403)
+// Autenticada por token secreto X-Sheets-Sync-Token (SHEETS_SYNC_TOKEN no Render)
+// Retorna dados já mascarados conforme LGPD (zero CPF aberto, zero senha/dica)
+// =========================================================================
+const EXPECTED_SHEETS_TOKEN = (
+  process.env.SHEETS_SYNC_TOKEN ||
+  crypto.createHmac('sha256', ENCRYPTION_KEY).update('geste-sheets-sync-v1').digest('hex').slice(0, 40)
+).trim();
+
+function verifySheetsToken(provided) {
+  const a = Buffer.from(String(provided || '').trim(), 'utf8');
+  const b = Buffer.from(EXPECTED_SHEETS_TOKEN, 'utf8');
+  if (!a.length || a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+app.post('/api/sheets/sync-snapshot', async (req, res) => {
+  try {
+    const token = req.headers['x-sheets-sync-token'] || req.body?.token || '';
+    if (!verifySheetsToken(token)) {
+      return res.status(401).json({ ok: false, error: 'Token de sincronização da planilha inválido ou ausente.' });
+    }
+    if (!firebaseAdminDb) {
+      return res.status(503).json({ ok: false, error: 'FIREBASE_SERVICE_ACCOUNT_JSON não configurado no servidor.' });
+    }
+
+    const companyCnpjFilter = String(req.body?.companyCnpj || '').replace(/\D/g, '');
+    const matchesCompany = (docCnpj) => {
+      if (!companyCnpjFilter) return true;
+      return String(docCnpj || '').replace(/\D/g, '') === companyCnpjFilter;
+    };
+
+    const readCollection = async (colName) => {
+      const snap = await firebaseAdminDb.collection(colName).get();
+      return snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+    };
+
+    const [dealsRaw, movementsRaw, customersRaw, ordersRaw, itemsRaw, expensesRaw, pageViewsRaw, serviceOrdersRaw] = await Promise.all([
+      readCollection('deals'),
+      readCollection('movements'),
+      readCollection('customers'),
+      readCollection('orders'),
+      readCollection('items'),
+      readCollection('expenses'),
+      readCollection('pageViews'),
+      readCollection('service_orders'),
+    ]);
+
+    // Sanitiza dados sensíveis antes de enviar para a planilha (LGPD: sem CPF aberto, sem senha/dica)
+    const sanitizeCustomerForSheet = (c) => ({
+      id: c.id || c.uid || '',
+      name: c.name || '',
+      email: c.email || '',
+      cpf: c.cpfMasked || (c.cpf ? maskCpf(c.cpf) : ''),
+      phone: c.phoneMasked || (c.phone ? maskPhone(c.phone) : ''),
+      address: c.addressMasked || maskAddress(c.address, c.city, c.state),
+      birthDate: c.birthDate || c.birthday || '',
+      cnpj: c.cnpj || '',
+      lastLoginAt: c.lastLoginAt || c.updatedAt || c.createdAt || '',
+      createdAt: c.createdAt || '',
+      piiProtected: true,
+    });
+
+    const sanitizeDealForSheet = (d) => ({
+      id: d.id || '',
+      client: d.client || '',
+      customerEmail: d.customerEmail || '',
+      customerCpf: d.customerCpf && String(d.customerCpf).includes('*') ? d.customerCpf : (d.customerCpf ? maskCpf(d.customerCpf) : ''),
+      phone: d.phone ? maskPhone(d.phone) : '',
+      address: maskAddress(d.address || ''),
+      salesperson: d.salesperson || '',
+      title: d.title || '',
+      value: Number(d.value || 0),
+      products: Array.isArray(d.products) ? d.products : [],
+      status: d.status || '',
+      shippingStatus: d.shippingStatus || '',
+      paymentMethod: d.paymentMethod || '',
+      source: d.source || '',
+      date: d.date || d.createdAt || '',
+      updatedAt: d.updatedAt || '',
+      companyCnpj: d.companyCnpj || '',
+      osNumber: d.osNumber || '',
+    });
+
+    const sanitizeOsForSheet = (os) => ({
+      id: os.id || '',
+      osNumber: os.osNumber || '',
+      origin: os.origin || '',
+      status: os.status || '',
+      customerName: os.customerName || '',
+      customerPhone: os.customerPhone ? maskPhone(os.customerPhone) : '',
+      customerEmail: os.customerEmail || '',
+      productName: os.productName || '',
+      serviceName: os.serviceName || '',
+      scheduledDate: os.scheduledDate || '',
+      scheduledTime: os.scheduledTime || '',
+      totalValue: Number(os.totalValue || 0),
+      paymentMethod: os.paymentMethod || '',
+      paymentStatus: os.paymentStatus || '',
+      technician: os.technician || '',
+      createdAt: os.createdAt || '',
+      companyCnpj: os.companyCnpj || '',
+    });
+
+    return res.json({
+      ok: true,
+      generatedAt: new Date().toISOString(),
+      collections: {
+        deals: dealsRaw.filter((d) => matchesCompany(d.companyCnpj)).map(sanitizeDealForSheet),
+        movements: movementsRaw.filter((m) => matchesCompany(m.companyCnpj)),
+        customers: customersRaw.filter((c) => matchesCompany(c.cnpj)).map(sanitizeCustomerForSheet),
+        orders: ordersRaw.filter((o) => matchesCompany(o.companyCnpj)),
+        items: itemsRaw.filter((i) => matchesCompany(i.companyCnpj)),
+        expenses: expensesRaw.filter((e) => matchesCompany(e.companyCnpj)),
+        pageViews: pageViewsRaw.filter((p) => matchesCompany(p.companyCnpj)),
+        service_orders: serviceOrdersRaw.filter((s) => matchesCompany(s.companyCnpj)).map(sanitizeOsForSheet),
+      },
+    });
+  } catch (err) {
+    console.error('Erro /api/sheets/sync-snapshot:', err);
+    return res.status(500).json({ ok: false, error: 'Erro ao gerar snapshot seguro para a planilha.' });
   }
 });
 

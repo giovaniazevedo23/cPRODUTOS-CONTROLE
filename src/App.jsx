@@ -2020,12 +2020,53 @@ function App() {
       const companyId = (customerInfo.cnpj || '').replace(/\D/g, '') || 'default';
       const nowIso = new Date().toISOString();
 
+      // Sela os dados pessoais completos (CPF + Telefone + Endereço) no Cofre em Camadas (AES-256-GCM + HKDF dividido em 2 coleções)
+      let piiSealed = !!customerInfo.piiSealed;
+      let phoneMasked = customerInfo.phoneMasked || '';
+      let addressMasked = customerInfo.addressMasked || '';
+      if (auth.currentUser) {
+        try {
+          const idToken = await auth.currentUser.getIdToken();
+          const sealRes = await fetch('/api/security/seal-customer-pii', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'Authorization': `Bearer ${idToken}`,
+            },
+            body: JSON.stringify({
+              targetUid: uid,
+              companyCnpj: customerInfo.cnpj || companies[0]?.cnpj || '',
+              cpf: digitsCpf || sessionCpfRef.current || '',
+              phone: customerInfo.phone || '',
+              email: customerInfo.email || auth.currentUser?.email || '',
+              zip: (checkoutForm.zip || '').trim(),
+              address: (checkoutForm.address || '').trim(),
+              neighborhood: (checkoutForm.neighborhood || '').trim(),
+              city: (checkoutForm.city || '').trim(),
+              state: (checkoutForm.state || '').trim().toUpperCase(),
+            }),
+          });
+          const sealData = await sealRes.json().catch(() => ({}));
+          if (sealRes.ok && sealData.ok) {
+            piiSealed = true;
+            if (sealData.cpfMasked) cpfMasked = sealData.cpfMasked;
+            if (sealData.phoneMasked) phoneMasked = sealData.phoneMasked;
+            if (sealData.addressMasked) addressMasked = sealData.addressMasked;
+          }
+        } catch (sealErr) {
+          console.warn('Aviso ao selar cofre em camadas:', sealErr);
+        }
+      }
+
       const updatedCustomer = stripUndefined({
         ...customerInfo,
         uid,
         name: customerInfo.name || auth.currentUser?.displayName || 'Cliente',
         email: customerInfo.email || auth.currentUser?.email || '',
         phone: customerInfo.phone || '',
+        phoneMasked: phoneMasked || undefined,
+        addressMasked: addressMasked || undefined,
+        piiSealed,
         cnpj: customerInfo.cnpj || companies[0]?.cnpj || '',
         cpf: cpfMasked,
         cpfMasked,
