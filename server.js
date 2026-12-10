@@ -283,6 +283,8 @@ app.use('/api/auth', createRateLimiter({ windowMs: 60 * 1000, max: 35 }));
 app.use('/api/security', createRateLimiter({ windowMs: 60 * 1000, max: 45 }));
 app.use('/api/admin', createRateLimiter({ windowMs: 60 * 1000, max: 50 }));
 app.use('/api/sheets', createRateLimiter({ windowMs: 60 * 1000, max: 20 }));
+app.use('/api/email', createRateLimiter({ windowMs: 15 * 60 * 1000, max: 40, message: 'Limite temporário de envios de e-mail atingido. Aguarde alguns minutos.' }));
+app.use('/api/incidents', createRateLimiter({ windowMs: 60 * 1000, max: 30 }));
 app.use('/mp-api', createRateLimiter({ windowMs: 60 * 1000, max: 120 }));
 
 const COMMON_EMAIL_TYPOS = {
@@ -1308,6 +1310,656 @@ app.get('/api/store/booked-slots', async (req, res) => {
   } catch (err) {
     console.warn('Aviso /api/store/booked-slots:', err?.message || err);
     return res.json({ ok: true, bookedSlots: [], nextTicketNumber: 1 });
+  }
+});
+
+// =========================================================================
+// MOTOR DE E-MAIL TRANSACIONAL (RESEND — ANTI-SPAM COM DOMÍNIO AUTENTICADO)
+// + CENTRAL DE CHAMADOS, CANCELAMENTO COM ESTORNO MP E MONITOR DE FALHAS
+// =========================================================================
+const RESEND_API_KEY = String(process.env.RESEND_API_KEY || '').trim();
+const DEFAULT_EMAIL_FROM = String(process.env.EMAIL_FROM || 'GESTE <suporte@geste.app.br>').trim();
+
+function sanitizeEmailHtml(rawHtml) {
+  let html = String(rawHtml || '');
+  // Remove imagens base64 pesadas do corpo (um dos maiores gatilhos de SPAM no Gmail/Outlook)
+  html = html.replace(
+    /<img[^>]+src=["']data:image\/[^"']+["'][^>]*>/gi,
+    '<p style="font-size:13px;color:#475569;background:#f8fafc;border:1px solid #e2e8f0;padding:10px 12px;border-radius:8px;">[Anexo de imagem disponível com segurança dentro do painel GESTE Gestão]</p>'
+  );
+  return html;
+}
+
+function htmlToPlainText(rawHtml) {
+  return String(rawHtml || '')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(p|div|h1|h2|h3|h4|li|tr)>/gi, '\n')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&copy;/gi, '(c)')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .replace(/[ \t]{2,}/g, ' ')
+    .trim();
+}
+
+async function logSystemIncidentServer({
+  companyCnpj = '',
+  module = 'Sistema',
+  severity = 'Média',
+  title = 'Ocorrência técnica registrada',
+  details = '',
+  dealId = '',
+  ticketId = '',
+  customerEmail = '',
+  source = 'servidor',
+}) {
+  if (!firebaseAdminDb) return null;
+  try {
+    const nowIso = new Date().toISOString();
+    const docData = {
+      companyCnpj: String(companyCnpj || ''),
+      module: String(module || 'Sistema').slice(0, 60),
+      severity: ['Alta', 'Média', 'Baixa'].includes(severity) ? severity : 'Média',
+      title: String(title || 'Ocorrência técnica').slice(0, 180),
+      details: String(details || '').slice(0, 2000),
+      dealId: String(dealId || ''),
+      ticketId: String(ticketId || ''),
+      customerEmail: String(customerEmail || '').toLowerCase(),
+      source: String(source || 'servidor'),
+      status: 'Novo',
+      resolutionNote: '',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+    const ref = await firebaseAdminDb.collection('system_incidents').add(docData);
+    return ref.id;
+  } catch (err) {
+    console.warn('[INCIDENTS] Falha ao gravar incidente:', err?.message || err);
+    return null;
+  }
+}
+
+async function resolveStoreContactInfo(companyCnpj) {
+  const cnpjDigits = String(companyCnpj || '').replace(/\D/g, '');
+  let storeName = 'Loja GESTE';
+  let storeEmail = '';
+  let formattedCnpj = String(companyCnpj || '');
+
+  if (!firebaseAdminDb || !cnpjDigits) {
+    return { storeName, storeEmail, formattedCnpj, cnpjDigits };
+  }
+
+  try {
+    const compSnap = await firebaseAdminDb.collection('companies').get();
+    for (const d of compSnap.docs) {
+      const data = d.data() || {};
+      const dDigits = String(data.cnpj || d.id || '').replace(/\D/g, '');
+      if (dDigits === cnpjDigits) {
+        storeName = data.name || storeName;
+        formattedCnpj = data.cnpj || formattedCnpj;
+        if (data.email && /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(String(data.email).trim())) {
+          storeEmail = String(data.email).trim().toLowerCase();
+        }
+        break;
+      }
+    }
+  } catch (err) {
+    console.warn('[STORE-CONTACT] Erro ao buscar companies:', err?.message || err);
+  }
+
+  if (!storeEmail) {
+    try {
+      const usersSnap = await firebaseAdminDb.collection('users').get();
+      let fallbackEmail = '';
+      for (const d of usersSnap.docs) {
+        const u = d.data() || {};
+        const uDigits = String(u.companyCnpj || '').replace(/\D/g, '');
+        if (uDigits !== cnpjDigits || u.approved === false) continue;
+        const candidate = String(u.companyEmail || u.email || d.id || '').trim().toLowerCase();
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(candidate)) continue;
+        if (u.role === 'Administrador') {
+          storeEmail = candidate;
+          if (u.companyName) storeName = u.companyName;
+          break;
+        }
+        if (!fallbackEmail) fallbackEmail = candidate;
+      }
+      if (!storeEmail && fallbackEmail) storeEmail = fallbackEmail;
+    } catch (err) {
+      console.warn('[STORE-CONTACT] Erro ao buscar users:', err?.message || err);
+    }
+  }
+
+  return { storeName, storeEmail, formattedCnpj, cnpjDigits };
+}
+
+async function verifyStoreStaffRequest(req, requestedCnpj) {
+  if (!firebaseAdminAuth || !firebaseAdminDb) {
+    const err = new Error('Servidor sem credencial administrativa do Firebase configurada.');
+    err.statusCode = 503;
+    throw err;
+  }
+  const authHeader = String(req.headers.authorization || '');
+  const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  if (!idToken) {
+    const err = new Error('Sessão não autenticada. Faça login novamente no GESTE Gestão.');
+    err.statusCode = 401;
+    throw err;
+  }
+  const decoded = await firebaseAdminAuth.verifyIdToken(idToken);
+  const staffEmail = String(decoded.email || '').trim().toLowerCase();
+  const staffSnap = await firebaseAdminDb.collection('users').doc(staffEmail).get();
+  if (!staffSnap.exists) {
+    const err = new Error('Permissão negada: usuário não encontrado na equipe.');
+    err.statusCode = 403;
+    throw err;
+  }
+  const staffData = staffSnap.data() || {};
+  if (staffData.approved === false) {
+    const err = new Error('Sua conta ainda aguarda aprovação do Administrador.');
+    err.statusCode = 403;
+    throw err;
+  }
+  const staffCnpjDigits = String(staffData.companyCnpj || '').replace(/\D/g, '');
+  const reqCnpjDigits = String(requestedCnpj || staffData.companyCnpj || '').replace(/\D/g, '');
+  if (!reqCnpjDigits || (staffCnpjDigits && reqCnpjDigits !== staffCnpjDigits)) {
+    const err = new Error('Você só pode operar registros da sua própria empresa.');
+    err.statusCode = 403;
+    throw err;
+  }
+  return {
+    staffEmail,
+    staffName: staffData.name || staffEmail,
+    staffRole: staffData.role || 'Vendedor',
+    cnpjDigits: reqCnpjDigits,
+    formattedCnpj: String(staffData.companyCnpj || requestedCnpj || reqCnpjDigits),
+  };
+}
+
+async function sendTransactionalEmail({
+  to,
+  subject,
+  html,
+  text,
+  replyTo,
+  fromName,
+  companyCnpj = '',
+}) {
+  const cleanTo = String(to || '').trim().toLowerCase();
+  if (!cleanTo || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(cleanTo)) {
+    return { ok: false, error: 'Destinatário de e-mail inválido.' };
+  }
+  if (!RESEND_API_KEY) {
+    return { ok: false, fallbackRequired: true, error: 'RESEND_API_KEY não configurada no servidor.' };
+  }
+
+  const safeHtml = sanitizeEmailHtml(html || '');
+  const safeText = String(text || '').trim() || htmlToPlainText(safeHtml);
+  let fromHeader = DEFAULT_EMAIL_FROM;
+  if (fromName && DEFAULT_EMAIL_FROM.includes('<')) {
+    const addrMatch = DEFAULT_EMAIL_FROM.match(/<([^>]+)>/);
+    if (addrMatch?.[1]) {
+      const cleanName = String(fromName).replace(/["<>]/g, '').trim().slice(0, 50);
+      if (cleanName) fromHeader = `${cleanName} <${addrMatch[1]}>`;
+    }
+  }
+
+  const payload = {
+    from: fromHeader,
+    to: [cleanTo],
+    subject: String(subject || 'Notificação GESTE').slice(0, 180),
+    html: safeHtml || `<p>${safeText}</p>`,
+    text: safeText,
+  };
+  if (replyTo && /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(String(replyTo).trim())) {
+    payload.reply_to = String(replyTo).trim().toLowerCase();
+  }
+
+  try {
+    const resp = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: {
+        'Authorization': `Bearer ${RESEND_API_KEY}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+    });
+    const respJson = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      const errMsg = respJson?.message || respJson?.name || `HTTP ${resp.status}`;
+      console.error('[RESEND] Erro no envio:', errMsg);
+      await logSystemIncidentServer({
+        companyCnpj,
+        module: 'E-mail',
+        severity: 'Alta',
+        title: `Falha ao enviar e-mail para ${cleanTo}`,
+        details: `Assunto: "${payload.subject}" | Retorno Resend: ${errMsg}`,
+        customerEmail: cleanTo,
+        source: 'resend',
+      });
+      return { ok: false, error: errMsg, fallbackRequired: resp.status === 401 || resp.status === 403 };
+    }
+    return { ok: true, id: respJson?.id || '', provider: 'resend' };
+  } catch (err) {
+    console.error('[RESEND] Exceção no envio:', err?.message || err);
+    await logSystemIncidentServer({
+      companyCnpj,
+      module: 'E-mail',
+      severity: 'Alta',
+      title: `Erro de conexão ao enviar e-mail para ${cleanTo}`,
+      details: err?.message || String(err),
+      customerEmail: cleanTo,
+      source: 'resend',
+    });
+    return { ok: false, error: err?.message || 'Erro de conexão com serviço de e-mail.', fallbackRequired: true };
+  }
+}
+
+app.get('/api/email/status', (_req, res) => {
+  return res.json({
+    ok: true,
+    configured: Boolean(RESEND_API_KEY),
+    provider: RESEND_API_KEY ? 'Resend (Domínio Autenticado)' : 'EmailJS (Fallback — configure RESEND_API_KEY)',
+    from: DEFAULT_EMAIL_FROM,
+  });
+});
+
+app.post('/api/email/send', async (req, res) => {
+  try {
+    const { to, subject, html, text, replyTo, fromName, companyCnpj } = req.body || {};
+    const result = await sendTransactionalEmail({ to, subject, html, text, replyTo, fromName, companyCnpj });
+    if (!result.ok) {
+      return res.status(result.fallbackRequired ? 503 : 400).json(result);
+    }
+    return res.json(result);
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err?.message || 'Erro interno ao enviar e-mail.' });
+  }
+});
+
+// Notificação oficial de novo chamado de suporte / pedido de cancelamento (encaminha sempre para a LOJA)
+app.post('/api/store/support-notify', async (req, res) => {
+  try {
+    const {
+      ticketId,
+      protocol,
+      companyCnpj,
+      category,
+      dealId,
+      customerName,
+      customerEmail,
+      customerPhone,
+      message,
+      hasAttachment,
+    } = req.body || {};
+
+    const { storeName, storeEmail, formattedCnpj } = await resolveStoreContactInfo(companyCnpj);
+    const cleanCustEmail = String(customerEmail || '').trim().toLowerCase();
+    const safeProto = String(protocol || (ticketId ? ticketId.slice(-6).toUpperCase() : '000000'));
+    const safeCategory = String(category || 'Atendimento');
+    const safeMsg = String(message || '').trim().slice(0, 3000);
+    const escapedMsg = safeMsg.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\n/g, '<br/>');
+
+    let storeNotified = false;
+    let customerNotified = false;
+    let fallbackRequired = false;
+
+    // 1) E-mail para a LOJA (sempre direcionado ao e-mail da empresa)
+    if (storeEmail) {
+      const storeHtml = `
+        <div style="font-family: Arial, Helvetica, sans-serif; color: #1f2937; max-width: 580px; margin: 0 auto; background: #ffffff; border: 1px solid #e5e7eb; border-radius: 10px; overflow: hidden;">
+          <div style="background: #f97316; padding: 18px 24px; color: #ffffff;">
+            <strong style="font-size: 18px;">${storeName}</strong>
+            <div style="font-size: 13px; opacity: 0.95; margin-top: 2px;">Novo chamado recebido pelo portal da loja — Protocolo #${safeProto}</div>
+          </div>
+          <div style="padding: 22px 24px; font-size: 14px; line-height: 1.6;">
+            <p style="margin: 0 0 12px;">Um cliente abriu uma solicitação que aguarda atenção da sua equipe no painel <strong>GESTE Gestão</strong>:</p>
+            <table style="width: 100%; border-collapse: collapse; margin-bottom: 16px; font-size: 13.5px;">
+              <tr><td style="padding: 6px 0; color: #64748b; width: 130px;">Tipo:</td><td style="padding: 6px 0;"><strong>${safeCategory}</strong></td></tr>
+              <tr><td style="padding: 6px 0; color: #64748b;">Cliente:</td><td style="padding: 6px 0;">${customerName || 'Cliente'}</td></tr>
+              <tr><td style="padding: 6px 0; color: #64748b;">E-mail:</td><td style="padding: 6px 0;">${cleanCustEmail || 'Não informado'}</td></tr>
+              ${customerPhone ? `<tr><td style="padding: 6px 0; color: #64748b;">Telefone:</td><td style="padding: 6px 0;">${customerPhone}</td></tr>` : ''}
+              ${dealId ? `<tr><td style="padding: 6px 0; color: #64748b;">Pedido vinculado:</td><td style="padding: 6px 0;"><strong>#${String(dealId).slice(-6)}</strong></td></tr>` : ''}
+            </table>
+            <div style="background: #f8fafc; border-left: 3px solid #f97316; padding: 12px 14px; border-radius: 4px; margin-bottom: 16px;">
+              <div style="font-size: 12px; color: #64748b; margin-bottom: 4px;">Mensagem do cliente:</div>
+              <div>${escapedMsg}</div>
+              ${hasAttachment ? '<div style="margin-top: 8px; font-size: 12px; color: #0f766e;">O cliente enviou uma imagem/comprovante (disponível no painel GESTE Gestão).</div>' : ''}
+            </div>
+            <p style="margin: 0;">Acesse <a href="https://adm.geste.app.br" style="color: #ea580c; font-weight: 700;">adm.geste.app.br</a> em <strong>Suporte e Falhas</strong> para responder ao cliente ou processar o cancelamento.</p>
+          </div>
+          <div style="background: #f8fafc; padding: 12px 24px; border-top: 1px solid #e5e7eb; font-size: 12px; color: #64748b;">
+            Notificação automática enviada pela plataforma GESTE (${formattedCnpj || 'Loja'}).
+          </div>
+        </div>
+      `;
+      const storeRes = await sendTransactionalEmail({
+        to: storeEmail,
+        subject: `[${safeCategory}] Protocolo #${safeProto} — ${customerName || 'Cliente'}`,
+        html: storeHtml,
+        replyTo: cleanCustEmail || undefined,
+        fromName: `${storeName} via GESTE`,
+        companyCnpj: formattedCnpj,
+      });
+      storeNotified = storeRes.ok;
+      if (storeRes.fallbackRequired) fallbackRequired = true;
+    } else {
+      await logSystemIncidentServer({
+        companyCnpj: formattedCnpj,
+        module: 'Suporte',
+        severity: 'Média',
+        title: `Chamado #${safeProto} sem e-mail da loja configurado`,
+        details: 'O chamado foi salvo normalmente no painel, mas não foi encontrado um e-mail de administrador para notificação.',
+        ticketId: String(ticketId || ''),
+        customerEmail: cleanCustEmail,
+        source: 'suporte',
+      });
+    }
+
+    // 2) Confirmação limpa e anti-spam para o CLIENTE
+    if (cleanCustEmail && /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(cleanCustEmail)) {
+      const custHtml = `
+        <div style="font-family: Arial, Helvetica, sans-serif; color: #1f2937; max-width: 580px; margin: 0 auto; background: #ffffff; border: 1px solid #e5e7eb; border-radius: 10px; overflow: hidden;">
+          <div style="background: #f97316; padding: 18px 24px; color: #ffffff;">
+            <strong style="font-size: 18px;">${storeName}</strong>
+            <div style="font-size: 13px; opacity: 0.95; margin-top: 2px;">Confirmação de atendimento — Protocolo #${safeProto}</div>
+          </div>
+          <div style="padding: 22px 24px; font-size: 14px; line-height: 1.6;">
+            <p style="margin: 0 0 12px;">Olá, <strong>${customerName || 'Cliente'}</strong>.</p>
+            <p style="margin: 0 0 14px;">Recebemos a sua solicitação e ela já foi encaminhada diretamente para a equipe da <strong>${storeName}</strong>.</p>
+            <div style="background: #f8fafc; border-left: 3px solid #f97316; padding: 12px 14px; border-radius: 4px; margin-bottom: 16px;">
+              <div><strong>Protocolo:</strong> #${safeProto}</div>
+              <div><strong>Assunto:</strong> ${safeCategory}</div>
+              ${dealId ? `<div><strong>Pedido:</strong> #${String(dealId).slice(-6)}</div>` : ''}
+              <div><strong>Status:</strong> Aberto (aguardando resposta da loja)</div>
+            </div>
+            <p style="margin: 0 0 12px;">Você pode acompanhar o andamento e as respostas diretamente na sua conta da loja em <strong>Suporte → Meus Chamados</strong>, ou responder a este e-mail.</p>
+            <p style="margin: 0; color: #64748b; font-size: 13px;">Atenciosamente,<br/>Equipe ${storeName}</p>
+          </div>
+        </div>
+      `;
+      const custRes = await sendTransactionalEmail({
+        to: cleanCustEmail,
+        subject: `Protocolo #${safeProto} recebido — ${storeName}`,
+        html: custHtml,
+        replyTo: storeEmail || undefined,
+        fromName: storeName,
+        companyCnpj: formattedCnpj,
+      });
+      customerNotified = custRes.ok;
+      if (custRes.fallbackRequired) fallbackRequired = true;
+    }
+
+    return res.json({
+      ok: true,
+      storeName,
+      storeEmailFound: Boolean(storeEmail),
+      storeEmailForFallback: fallbackRequired ? storeEmail : undefined,
+      storeNotified,
+      customerNotified,
+      fallbackRequired,
+    });
+  } catch (err) {
+    console.error('Erro /api/store/support-notify:', err);
+    return res.status(500).json({ ok: false, error: err?.message || 'Erro ao notificar suporte.' });
+  }
+});
+
+// Cancelamento oficial de pedido com Estorno Automático no Mercado Pago + Devolução ao Estoque
+app.post('/api/admin/cancel-deal', async (req, res) => {
+  try {
+    const { dealId, companyCnpj, reason, ticketId, refundMercadoPago = true } = req.body || {};
+    if (!dealId) {
+      return res.status(400).json({ ok: false, error: 'ID do pedido é obrigatório.' });
+    }
+
+    const staff = await verifyStoreStaffRequest(req, companyCnpj);
+    const dealRef = firebaseAdminDb.collection('deals').doc(String(dealId));
+    const dealSnap = await dealRef.get();
+    if (!dealSnap.exists) {
+      return res.status(404).json({ ok: false, error: 'Pedido não encontrado.' });
+    }
+
+    const deal = dealSnap.data() || {};
+    const dealCnpjDigits = String(deal.companyCnpj || '').replace(/\D/g, '');
+    if (dealCnpjDigits && dealCnpjDigits !== staff.cnpjDigits) {
+      return res.status(403).json({ ok: false, error: 'Este pedido pertence a outra empresa.' });
+    }
+
+    const cleanReason = String(reason || 'Cancelamento aprovado pela loja').trim().slice(0, 500);
+    const nowIso = new Date().toISOString();
+    let refundStatus = deal.refundStatus || 'not_applicable';
+    let refundId = deal.refundId || '';
+    let refundMessage = 'Pedido sem pagamento online vinculado ao Mercado Pago (estorno não necessário ou manual).';
+
+    // 1) Estorno automático no Mercado Pago quando houver mpPaymentId e a loja optar por estornar
+    const mpPaymentId = String(deal.mpPaymentId || '').trim();
+    if (mpPaymentId && refundMercadoPago !== false && refundStatus !== 'refunded') {
+      const { token: mpToken } = await resolveStoreMpToken(staff.formattedCnpj, 'store_sale');
+      if (!mpToken) {
+        await logSystemIncidentServer({
+          companyCnpj: staff.formattedCnpj,
+          module: 'Pagamentos',
+          severity: 'Alta',
+          title: `Estorno MP bloqueado — Pedido #${String(dealId).slice(-6)}`,
+          details: 'A loja não possui Access Token do Mercado Pago configurado para estornar automaticamente.',
+          dealId: String(dealId),
+          ticketId: String(ticketId || ''),
+          customerEmail: deal.customerEmail || '',
+          source: 'cancelamento',
+        });
+        return res.status(400).json({
+          ok: false,
+          allowForceCancelWithoutRefund: true,
+          error: 'Conta Mercado Pago da loja não configurada para estorno automático. Você pode estornar no app do Mercado Pago e confirmar o cancelamento sem estorno automático.',
+        });
+      }
+
+      const refundResp = await fetch(`https://api.mercadopago.com/v1/payments/${encodeURIComponent(mpPaymentId)}/refunds`, {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${mpToken}`,
+          'Content-Type': 'application/json',
+          'X-Idempotency-Key': `refund-${dealId}-${Date.now()}`,
+        },
+        body: JSON.stringify({}),
+      });
+      const refundJson = await refundResp.json().catch(() => ({}));
+
+      if (refundResp.ok) {
+        refundStatus = 'refunded';
+        refundId = String(refundJson?.id || '');
+        refundMessage = `Estorno aprovado automaticamente no Mercado Pago (ID ${refundId || mpPaymentId}).`;
+      } else {
+        const errDetail = refundJson?.message || refundJson?.error || `HTTP ${refundResp.status}`;
+        const alreadyRefunded = String(errDetail).toLowerCase().includes('already') || String(errDetail).toLowerCase().includes('refunded');
+        if (alreadyRefunded) {
+          refundStatus = 'refunded';
+          refundMessage = 'Pagamento já constava como estornado no Mercado Pago.';
+        } else {
+          await logSystemIncidentServer({
+            companyCnpj: staff.formattedCnpj,
+            module: 'Pagamentos',
+            severity: 'Alta',
+            title: `Falha ao estornar Pedido #${String(dealId).slice(-6)} no Mercado Pago`,
+            details: `Payment ID: ${mpPaymentId} | Retorno MP: ${errDetail}`,
+            dealId: String(dealId),
+            ticketId: String(ticketId || ''),
+            customerEmail: deal.customerEmail || '',
+            source: 'mercadopago-refund',
+          });
+          return res.status(400).json({
+            ok: false,
+            allowForceCancelWithoutRefund: true,
+            error: `Mercado Pago recusou o estorno automático: ${errDetail}. Se você já estornou manualmente no app do Mercado Pago, clique para cancelar sem acionar o estorno online.`,
+          });
+        }
+      }
+    } else if (mpPaymentId && refundMercadoPago === false) {
+      refundStatus = 'manual';
+      refundMessage = 'Cancelado pela loja com estorno marcado como manual.';
+    }
+
+    // 2) Devolve itens ao estoque (apenas se o pedido ainda não estava cancelado/devolvido)
+    let restoredItemsCount = 0;
+    const alreadyCancelled = deal.status === 'Perdido' && deal.stockRestoredOnCancel === true;
+    if (!alreadyCancelled && Array.isArray(deal.products)) {
+      for (const prod of deal.products) {
+        const qty = Number(prod.quantity || 0);
+        if (!prod.id || qty <= 0) continue;
+        try {
+          const itemRef = firebaseAdminDb.collection('items').doc(String(prod.id));
+          const itemSnap = await itemRef.get();
+          if (itemSnap.exists) {
+            const itemData = itemSnap.data() || {};
+            const nextQty = Number(itemData.quantity || 0) + qty;
+            const nextSold = Math.max(0, Number(itemData.sold || 0) - qty);
+            await itemRef.update({
+              quantity: nextQty,
+              sold: nextSold,
+              lastMovementDate: nowIso,
+            });
+            await firebaseAdminDb.collection('movements').add({
+              itemId: String(prod.id),
+              itemName: prod.name || itemData.name || 'Produto',
+              sku: itemData.sku || '',
+              type: 'Entrada',
+              quantity: qty,
+              reason: `Devolução por cancelamento do Pedido #${String(dealId).slice(-6)}`,
+              user: staff.staffName,
+              companyCnpj: staff.formattedCnpj,
+              date: nowIso,
+            });
+            restoredItemsCount += qty;
+          }
+        } catch (stockErr) {
+          console.warn('[CANCEL-DEAL] Erro ao devolver estoque do item', prod.id, stockErr?.message || stockErr);
+        }
+      }
+    }
+
+    // 3) Atualiza o pedido como Cancelado
+    const prevTracking = Array.isArray(deal.tracking) ? deal.tracking : [];
+    const nextTracking = [
+      ...prevTracking,
+      {
+        date: nowIso,
+        msg: `Pedido cancelado pela loja. Motivo: ${cleanReason}. ${refundStatus === 'refunded' ? 'Estorno realizado no Mercado Pago.' : ''}`.trim(),
+      },
+    ];
+    await dealRef.update({
+      status: 'Perdido',
+      shippingStatus: 'Cancelado',
+      cancelledAt: nowIso,
+      cancelledBy: staff.staffEmail,
+      cancelReason: cleanReason,
+      refundStatus,
+      refundId,
+      stockRestoredOnCancel: true,
+      tracking: nextTracking,
+    });
+
+    // 4) Se houver chamado de suporte vinculado, marca como Resolvido com a resposta oficial
+    if (ticketId) {
+      try {
+        const ticketRef = firebaseAdminDb.collection('support_tickets').doc(String(ticketId));
+        const ticketSnap = await ticketRef.get();
+        if (ticketSnap.exists) {
+          const tData = ticketSnap.data() || {};
+          const prevReplies = Array.isArray(tData.replies) ? tData.replies : [];
+          await ticketRef.update({
+            status: 'Resolvido',
+            resolvedAt: nowIso,
+            resolvedBy: staff.staffEmail,
+            updatedAt: nowIso,
+            replies: [
+              ...prevReplies,
+              {
+                sender: 'loja',
+                authorName: staff.staffName,
+                message: `Cancelamento aprovado para o Pedido #${String(dealId).slice(-6)}. ${refundMessage} Motivo registrado: ${cleanReason}.`,
+                createdAt: nowIso,
+              },
+            ],
+          });
+        }
+      } catch (tErr) {
+        console.warn('[CANCEL-DEAL] Aviso ao atualizar ticket vinculado:', tErr?.message || tErr);
+      }
+    }
+
+    // 5) Notifica o cliente por e-mail limpo (Resend)
+    if (deal.customerEmail) {
+      const { storeName, storeEmail } = await resolveStoreContactInfo(staff.formattedCnpj);
+      const cancelHtml = `
+        <div style="font-family: Arial, Helvetica, sans-serif; color: #1f2937; max-width: 580px; margin: 0 auto; background: #ffffff; border: 1px solid #e5e7eb; border-radius: 10px; overflow: hidden;">
+          <div style="background: #f97316; padding: 18px 24px; color: #ffffff;">
+            <strong style="font-size: 18px;">${storeName}</strong>
+            <div style="font-size: 13px; opacity: 0.95; margin-top: 2px;">Atualização do Pedido #${String(dealId).slice(-6)}</div>
+          </div>
+          <div style="padding: 22px 24px; font-size: 14px; line-height: 1.6;">
+            <p style="margin: 0 0 12px;">Olá, <strong>${deal.client || 'Cliente'}</strong>.</p>
+            <p style="margin: 0 0 14px;">Informamos que o cancelamento do seu pedido <strong>#${String(dealId).slice(-6)}</strong> (valor R$ ${Number(deal.value || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}) foi concluído pela equipe da <strong>${storeName}</strong>.</p>
+            <div style="background: #f8fafc; border-left: 3px solid #16a34a; padding: 12px 14px; border-radius: 4px; margin-bottom: 16px;">
+              <div><strong>Status do pedido:</strong> Cancelado</div>
+              <div><strong>Motivo:</strong> ${cleanReason}</div>
+              <div><strong>Reembolso:</strong> ${refundMessage}</div>
+            </div>
+            <p style="margin: 0; color: #64748b; font-size: 13px;">Qualquer dúvida, responda diretamente a este e-mail ou fale conosco pelo portal da loja.<br/>Equipe ${storeName}</p>
+          </div>
+        </div>
+      `;
+      await sendTransactionalEmail({
+        to: deal.customerEmail,
+        subject: `Pedido #${String(dealId).slice(-6)} cancelado — ${storeName}`,
+        html: cancelHtml,
+        replyTo: storeEmail || undefined,
+        fromName: storeName,
+        companyCnpj: staff.formattedCnpj,
+      });
+    }
+
+    return res.json({
+      ok: true,
+      dealId: String(dealId),
+      refundStatus,
+      refundId,
+      refundMessage,
+      restoredItemsCount,
+    });
+  } catch (err) {
+    console.error('Erro /api/admin/cancel-deal:', err);
+    return res.status(err.statusCode || 500).json({ ok: false, error: err?.message || 'Erro ao cancelar pedido.' });
+  }
+});
+
+// Registro de falhas e erros técnicos pelo front-end (Loja ou Gestão) para a loja acompanhar e resolver
+app.post('/api/incidents/report', async (req, res) => {
+  try {
+    const { companyCnpj, module, severity, title, details, dealId, ticketId, customerEmail, source } = req.body || {};
+    if (!title) {
+      return res.status(400).json({ ok: false, error: 'Título da ocorrência é obrigatório.' });
+    }
+    const id = await logSystemIncidentServer({
+      companyCnpj,
+      module,
+      severity,
+      title,
+      details,
+      dealId,
+      ticketId,
+      customerEmail,
+      source: source || 'web',
+    });
+    return res.json({ ok: true, id });
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err?.message || 'Erro ao registrar falha.' });
   }
 });
 

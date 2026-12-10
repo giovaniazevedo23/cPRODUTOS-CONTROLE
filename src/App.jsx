@@ -415,9 +415,14 @@ function App() {
   const [showReviewModal, setShowReviewModal] = useState(false);
   const [showSuccessModal, setShowSuccessModal] = useState(false);
   const [showSupportModal, setShowSupportModal] = useState(false);
-  const [supportTarget, setSupportTarget] = useState('loja');
+  const [supportModalTab, setSupportModalTab] = useState('abrir'); // 'abrir' | 'meus'
+  const [supportCategory, setSupportCategory] = useState('Dúvida sobre Produto ou Entrega');
+  const [supportOrderId, setSupportOrderId] = useState('');
   const [supportMessage, setSupportMessage] = useState('');
   const [supportAttachment, setSupportAttachment] = useState(null);
+  const [mySupportTickets, setMySupportTickets] = useState([]);
+  const [ticketReplyDrafts, setTicketReplyDrafts] = useState({});
+  const [isReplyingTicket, setIsReplyingTicket] = useState('');
   const [chatAttachment, setChatAttachment] = useState(null);
   const [isSupportSending, setIsSupportSending] = useState(false);
   const [reviewData, setReviewData] = useState({ salesperson: '', stars: 5, comment: '' });
@@ -830,8 +835,95 @@ function App() {
         )
       : () => {};
 
-    return () => { unsubItems(); unsubComp(); unsubDeals(); unsubUsers(); unsubReviews(); unsubProductReviews(); unsubCoupons(); unsubNotifications(); unsubOsUid(); unsubOsEmail(); };
+    // Chamados de suporte e solicitações de cancelamento do cliente
+    let ticketsByUid = [];
+    let ticketsByEmail = [];
+    const mergeMyTickets = () => {
+      const map = new Map();
+      [...ticketsByUid, ...ticketsByEmail].forEach((t) => {
+        if (!t?.id) return;
+        if (currentStoreCnpjDigits && t.companyCnpj && String(t.companyCnpj).replace(/\D/g, '') !== currentStoreCnpjDigits) return;
+        map.set(t.id, t);
+      });
+      setMySupportTickets(Array.from(map.values()).sort((a, b) => new Date(b.updatedAt || b.createdAt || 0) - new Date(a.updatedAt || a.createdAt || 0)));
+    };
+    const unsubTicketsUid = currentUidForOs
+      ? onSnapshot(
+          query(collection(db, 'support_tickets'), where('customerUid', '==', currentUidForOs)),
+          (snap) => {
+            ticketsByUid = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+            mergeMyTickets();
+          },
+          (err) => console.warn('Aviso ao ouvir support_tickets (uid):', err?.code || err)
+        )
+      : () => {};
+    const unsubTicketsEmail = currentEmailForOs
+      ? onSnapshot(
+          query(collection(db, 'support_tickets'), where('customerEmail', '==', currentEmailForOs)),
+          (snap) => {
+            ticketsByEmail = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+            mergeMyTickets();
+          },
+          (err) => console.warn('Aviso ao ouvir support_tickets (email):', err?.code || err)
+        )
+      : () => {};
+
+    return () => { unsubItems(); unsubComp(); unsubDeals(); unsubUsers(); unsubReviews(); unsubProductReviews(); unsubCoupons(); unsubNotifications(); unsubOsUid(); unsubOsEmail(); unsubTicketsUid(); unsubTicketsEmail(); };
   }, [customerInfo, authReadyState.resolved, authReadyState.uid]);
+
+  // Envio de e-mail transacional anti-spam (prioriza Resend autenticado no servidor, com fallback seguro EmailJS)
+  const sendEmailPreferServer = async ({ to, subject, html, replyTo, fromName, companyCnpj }) => {
+    const cleanTo = String(to || '').trim().toLowerCase();
+    if (!cleanTo) return false;
+    try {
+      const resp = await fetch('/api/email/send', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          to: cleanTo,
+          subject,
+          html,
+          replyTo,
+          fromName: fromName || activeStoreCompany?.name || 'GESTE Loja',
+          companyCnpj: companyCnpj || customerInfo?.cnpj || '',
+        }),
+      });
+      const json = await resp.json().catch(() => ({}));
+      if (resp.ok && json?.ok) return true;
+      if (!json?.fallbackRequired) {
+        console.warn('Aviso envio de e-mail servidor:', json?.error || resp.status);
+      }
+    } catch (srvErr) {
+      console.warn('Fallback EmailJS acionado:', srvErr?.message || srvErr);
+    }
+    await emailjs.send(
+      'service_n2k30o9',
+      'template_tht2nks',
+      { to_email: cleanTo, subject, html_message: html },
+      { publicKey: 'mNLHg4WMPI_KmzA8c' }
+    );
+    return true;
+  };
+
+  // Reporta automaticamente falhas técnicas reais para a aba "Falhas e Erros" do painel da loja
+  const reportStoreIncident = ({ module = 'Loja', severity = 'Média', title, details = '', dealId = '', ticketId = '' }) => {
+    if (!title) return;
+    fetch('/api/incidents/report', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        companyCnpj: customerInfo?.cnpj || activeStoreCompany?.cnpj || '',
+        module,
+        severity,
+        title,
+        details: String(details || '').slice(0, 1500),
+        dealId: String(dealId || ''),
+        ticketId: String(ticketId || ''),
+        customerEmail: customerInfo?.email || '',
+        source: 'loja-online',
+      }),
+    }).catch(() => {});
+  };
 
   const clearLocalAccountCaches = () => {
     cloudSyncReadyRef.current = false;
@@ -1168,16 +1260,12 @@ function App() {
         </div>
       </div>
     `;
-    await emailjs.send(
-      'service_n2k30o9',
-      'template_tht2nks',
-      {
-        to_email: targetEmail,
-        subject: 'Redefinir sua senha de acesso — GESTE Loja',
-        html_message: resetHtml
-      },
-      { publicKey: 'mNLHg4WMPI_KmzA8c' }
-    );
+    await sendEmailPreferServer({
+      to: targetEmail,
+      subject: 'Redefinir sua senha de acesso — GESTE Loja',
+      html: resetHtml,
+      fromName: 'GESTE Loja',
+    });
   };
 
   const handleConfirmBrandedPasswordReset = async (newPwd) => {
@@ -1517,16 +1605,12 @@ function App() {
         <p style="font-size: 13px; color: #6B7280; text-align: center;">Se você não solicitou este cadastro, basta ignorar este e-mail — nenhuma conta será criada.</p>
       </div>
     `;
-    await emailjs.send(
-      'service_n2k30o9',
-      'template_tht2nks',
-      {
-        to_email: targetEmail,
-        subject: `${code} é o seu código de verificação — GESTE Loja`,
-        html_message: otpHtml
-      },
-      { publicKey: 'mNLHg4WMPI_KmzA8c' }
-    );
+    await sendEmailPreferServer({
+      to: targetEmail,
+      subject: `${code} é o seu código de verificação — GESTE Loja`,
+      html: otpHtml,
+      fromName: 'GESTE Loja',
+    });
   };
 
   const handleResendRegisterOtp = async () => {
@@ -2518,6 +2602,7 @@ function App() {
       shippingStatus: hasServiceOrder ? 'Agendado (OS Aberta)' : 'Recebido',
       paymentMethod: activeMethod,
       paymentProvider: override?.provider || 'MercadoPago',
+      mpPaymentId: override?.mpPaymentId ? String(override.mpPaymentId) : '',
       orderNsu: override?.orderNsu || '',
       transactionNsu: override?.transactionNsu || '',
       receiptUrl: override?.receiptUrl || '',
@@ -2685,20 +2770,22 @@ function App() {
             </div>
           `;
 
-          await emailjs.send(
-            'service_n2k30o9',
-            'template_tht2nks',
-            {
-              to_email: activeCust.email,
-              subject: hasServiceOrder ? `Ordem de Serviço ${osNumber} Agendada - GESTE` : `Seu Recibo GESTE - Pedido #${deal.id.slice(-6)}`,
-              html_message: receiptHtml
-            },
-            {
-              publicKey: 'mNLHg4WMPI_KmzA8c'
-            }
-          );
+          await sendEmailPreferServer({
+            to: activeCust.email,
+            subject: hasServiceOrder ? `Ordem de Serviço ${osNumber} Agendada - ${activeStoreCompany?.name || 'GESTE'}` : `Recibo do Pedido #${deal.id.slice(-6)} - ${activeStoreCompany?.name || 'GESTE'}`,
+            html: receiptHtml,
+            fromName: activeStoreCompany?.name || 'GESTE Loja',
+            companyCnpj: activeCust.cnpj || '',
+          });
         } catch (emailErr) {
           console.error('Erro ao enviar recibo por email:', emailErr);
+          reportStoreIncident({
+            module: 'E-mail',
+            severity: 'Média',
+            title: `Falha ao enviar recibo do Pedido #${deal.id.slice(-6)}`,
+            details: emailErr?.message || String(emailErr),
+            dealId: deal.id,
+          });
         }
       }
 
@@ -2967,15 +3054,33 @@ function App() {
             companyCnpj: storeCnpj
           });
         } else if (response.status === 503) {
+          reportStoreIncident({
+            module: 'Pagamentos',
+            severity: 'Alta',
+            title: 'Checkout PIX indisponível (Mercado Pago não configurado)',
+            details: data?.message || 'HTTP 503 ao gerar PIX na loja online.',
+          });
           alert(
             'PIX temporariamente indisponível nesta loja. Tente novamente em instantes ou fale com o atendimento da loja.'
           );
         } else {
           const causeMsg = Array.isArray(data.cause) && data.cause[0]?.description ? ` (${data.cause[0].description})` : '';
+          reportStoreIncident({
+            module: 'Pagamentos',
+            severity: 'Alta',
+            title: 'Erro ao gerar cobrança PIX no Mercado Pago',
+            details: `${data.message || `HTTP ${response.status}`}${causeMsg}`,
+          });
           alert('Erro ao gerar PIX: ' + (data.message || `HTTP ${response.status}`) + causeMsg);
         }
       } catch (err) {
         console.error(err);
+        reportStoreIncident({
+          module: 'Pagamentos',
+          severity: 'Alta',
+          title: 'Falha de conexão no pagamento PIX',
+          details: err?.message || String(err),
+        });
         alert('Erro ao conectar com o gateway de pagamento. Verifique sua internet e tente novamente.');
       }
       setIsPixLoading(false);
@@ -3002,8 +3107,9 @@ function App() {
           const data = await res.json();
           if (data.status === 'approved') {
             clearInterval(intervalId);
+            const approvedPixId = String(data.id || pixPayment.id || '');
             setPixPayment(null);
-            finalizeCheckout();
+            finalizeCheckout({ mpPaymentId: approvedPixId, provider: 'MercadoPago' });
           } else if (data.status === 'cancelled' || data.status === 'rejected') {
             clearInterval(intervalId);
             setPixPayment(null);
@@ -3133,16 +3239,28 @@ function App() {
               const data = await response.json();
               if (data.status === 'approved') {
                 setShowMpCardForm(false);
-                await finalizeCheckout();
+                await finalizeCheckout({ mpPaymentId: String(data.id || ''), provider: 'MercadoPago' });
               } else if (data.status === 'in_process') {
                 setShowMpCardForm(false);
                 alert('Pagamento em análise! Seu pedido será confirmado em breve.');
-                await finalizeCheckout();
+                await finalizeCheckout({ mpPaymentId: String(data.id || ''), provider: 'MercadoPago' });
               } else {
+                reportStoreIncident({
+                  module: 'Pagamentos',
+                  severity: 'Média',
+                  title: 'Pagamento com cartão recusado ou erro no Mercado Pago',
+                  details: `${data.status || 'erro'}: ${data.status_detail || data.message || 'Sem detalhe'}`,
+                });
                 alert('Pagamento não aprovado: ' + (data.status_detail || data.message || 'Verifique os dados e tente novamente.'));
               }
             } catch (err) {
               console.error(err);
+              reportStoreIncident({
+                module: 'Pagamentos',
+                severity: 'Alta',
+                title: 'Erro técnico ao processar pagamento com cartão',
+                details: err?.message || String(err),
+              });
               alert('Erro ao processar pagamento. Tente novamente.');
             }
             setIsCardLoading(false);
@@ -5798,6 +5916,24 @@ function App() {
                               <span>Avaliar Vendedor</span>
                             </button>
                           )}
+
+                          <button
+                            type="button"
+                            className="loja-btn-secondary-pill"
+                            style={{ color: '#b91c1c', borderColor: '#fecaca', background: '#fef2f2' }}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setSupportCategory('Cancelamento / Reembolso');
+                              setSupportOrderId(deal.id);
+                              setSupportMessage('');
+                              setSupportModalTab('abrir');
+                              setShowMyProfile(false);
+                              setShowSupportModal(true);
+                            }}
+                          >
+                            <Headset size={15} />
+                            <span>Solicitar Cancelamento / Problema</span>
+                          </button>
                         </div>
 
                         {/* Informações da Nota Fiscal */}
@@ -6934,204 +7070,365 @@ function App() {
         );
       })()}
 
-      {/* ===== Modal: Suporte ===== */}
+      {/* ===== Modal: Suporte e Cancelamentos (Direto para a Loja) ===== */}
       {showSupportModal && (
-        <div className="modal-overlay" style={{ zIndex: 1100 }}>
-          <div className="modal-content glass-panel" style={{ maxWidth: '500px' }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1.5rem' }}>
-              <h2 style={{ fontSize: '1.5rem', color: 'white', background: 'var(--primary-color)', padding: '0.5rem 1.5rem', borderRadius: '4px', margin: 0, display: 'inline-block' }}>Suporte</h2>
+        <div className="modal-overlay" style={{ zIndex: 1100 }} onClick={() => setShowSupportModal(false)}>
+          <div className="modal-content glass-panel" style={{ maxWidth: '580px', maxHeight: '90vh', overflowY: 'auto' }} onClick={(e) => e.stopPropagation()}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem', gap: '0.75rem' }}>
+              <div>
+                <h2 style={{ fontSize: '1.25rem', color: '#111827', margin: 0, fontWeight: 800 }}>
+                  Central de Suporte — {activeStoreCompany?.name || 'Atendimento da Loja'}
+                </h2>
+                <p style={{ margin: '0.2rem 0 0', fontSize: '0.82rem', color: '#64748b' }}>
+                  Dúvidas, cancelamentos, reembolsos e erros vão direto para a equipe desta loja.
+                </p>
+              </div>
               <button onClick={() => setShowSupportModal(false)} style={{ background: 'none', border: 'none', fontSize: '1.5rem', cursor: 'pointer', color: 'var(--text-secondary)' }}>×</button>
             </div>
-            
-            <p style={{ color: 'var(--text-secondary)', marginBottom: '1rem', fontSize: '0.95rem' }}>
-              Tem alguma dúvida ou problema? Envie uma mensagem diretamente para nossa equipe que responderemos em breve!
-            </p>
 
-            {/* Atalho direto para Meus Serviços */}
-            <div style={{ background: '#fff7ed', border: '1px solid #fed7aa', borderRadius: '12px', padding: '0.85rem 1rem', marginBottom: '1.15rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.6rem' }}>
-              <div style={{ fontSize: '0.82rem', color: '#9a3412', lineHeight: 1.4, flex: '1 1 200px' }}>
-                <strong>Meus Serviços e Agendamentos:</strong> acompanhe seus atendimentos, veja o que foi feito ou agende um horário.
-              </div>
+            {/* Abas do modal */}
+            <div style={{ display: 'flex', gap: '0.5rem', marginBottom: '1rem', borderBottom: '1px solid #e2e8f0', paddingBottom: '0.65rem' }}>
               <button
                 type="button"
-                onClick={() => { setShowSupportModal(false); setServicesModalTab('lista'); setShowMyServicesModal(true); }}
-                style={{ background: '#f97316', color: '#ffffff', border: 'none', borderRadius: '9px', padding: '0.5rem 0.85rem', fontSize: '0.78rem', fontWeight: 700, cursor: 'pointer', flexShrink: 0 }}
+                onClick={() => setSupportModalTab('abrir')}
+                style={{
+                  flex: 1, padding: '0.55rem 0.9rem', borderRadius: '9px', border: 'none', cursor: 'pointer', fontWeight: 700, fontSize: '0.84rem',
+                  background: supportModalTab === 'abrir' ? 'var(--primary-color)' : '#f1f5f9',
+                  color: supportModalTab === 'abrir' ? '#ffffff' : '#475569'
+                }}
               >
-                Abrir Meus Serviços
+                Abrir Chamado
+              </button>
+              <button
+                type="button"
+                onClick={() => setSupportModalTab('meus')}
+                style={{
+                  flex: 1, padding: '0.55rem 0.9rem', borderRadius: '9px', border: 'none', cursor: 'pointer', fontWeight: 700, fontSize: '0.84rem',
+                  background: supportModalTab === 'meus' ? 'var(--primary-color)' : '#f1f5f9',
+                  color: supportModalTab === 'meus' ? '#ffffff' : '#475569'
+                }}
+              >
+                Meus Chamados ({mySupportTickets.length})
               </button>
             </div>
 
-            <form onSubmit={async (e) => {
-              e.preventDefault();
-              if (!supportMessage.trim()) return;
-              
-              setIsSupportSending(true);
-              try {
-                let targetEmail = 'geste.suporte@gmail.com';
-                let subject = `Novo Chamado de Suporte de ${customerInfo?.name || 'Cliente'} (GESTE)`;
+            {supportModalTab === 'abrir' ? (
+              <>
+                {/* Atalho direto para Meus Serviços */}
+                <div style={{ background: '#fff7ed', border: '1px solid #fed7aa', borderRadius: '12px', padding: '0.8rem 1rem', marginBottom: '1rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.6rem' }}>
+                  <div style={{ fontSize: '0.8rem', color: '#9a3412', lineHeight: 1.4, flex: '1 1 200px' }}>
+                    <strong>Meus Serviços e Agendamentos:</strong> acompanhe ordens de serviço ou agende um horário.
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => { setShowSupportModal(false); setServicesModalTab('lista'); setShowMyServicesModal(true); }}
+                    style={{ background: '#f97316', color: '#ffffff', border: 'none', borderRadius: '8px', padding: '0.45rem 0.8rem', fontSize: '0.76rem', fontWeight: 700, cursor: 'pointer', flexShrink: 0 }}
+                  >
+                    Abrir Meus Serviços
+                  </button>
+                </div>
 
-                if (supportTarget === 'loja') {
-                  const storeUsers = users.filter(u => u.companyCnpj === customerInfo?.cnpj);
-                  const storeEmail = storeUsers.find(u => u.companyEmail)?.companyEmail || storeUsers.find(u => u.email)?.email;
-                  if (storeEmail) {
-                    targetEmail = storeEmail;
-                    subject = `Contato via Loja: ${customerInfo?.name || 'Cliente'}`;
-                  } else {
-                    alert('Não foi possível encontrar o e-mail desta loja. Sua mensagem será enviada ao suporte da GESTE.');
+                <form onSubmit={async (e) => {
+                  e.preventDefault();
+                  if (!supportMessage.trim()) return;
+                  if (!customerInfo) {
+                    alert('Faça login na sua conta para abrir um chamado.');
+                    return;
                   }
-                }
 
-                await emailjs.send(
-                  'service_n2k30o9',
-                  'template_tht2nks',
-                  {
-                    to_email: targetEmail,
-                    subject: subject,
-                    html_message: `<p><strong>Destino:</strong> ${supportTarget === 'loja' ? 'Loja' : 'Plataforma GESTE'}</p><p><strong>Cliente:</strong> ${customerInfo?.name}</p><p><strong>CPF:</strong> ${customerInfo?.cpf}</p><p><strong>Email:</strong> ${customerInfo?.email || 'Não informado'}</p><p><strong>Mensagem:</strong><br/>${supportMessage}</p>` + (supportAttachment ? `<br/><p><strong>Anexo:</strong></p><img src="${supportAttachment}" style="max-width:100%; max-height:400px;" />` : '')
-                  },
-                  { publicKey: 'mNLHg4WMPI_KmzA8c' }
-                );
-                
-                // Envio do e-mail automático para o cliente (Protocolo)
-                if (customerInfo?.email) {
-                  const protocolo = Math.floor(100000 + Math.random() * 900000);
-                  
-                  const autoReplyHtml = `
-                    <div style="font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; color: #333; max-width: 600px; margin: 0 auto; background: #fff; padding: 0; border-radius: 12px; border: 1px solid #eef0f2; overflow: hidden; box-shadow: 0 4px 20px rgba(0,0,0,0.05);">
-                      
-                      <!-- Header Banner -->
-                      <div style="background: linear-gradient(135deg, #FF921C 0%, #FFA94D 100%); padding: 40px 20px; text-align: center; position: relative;">
-                        <!-- Decorações de fundo -->
-                        <div style="position: absolute; top: 0; left: 0; width: 100%; height: 100%; opacity: 0.1; background-image: radial-gradient(circle at 10% 20%, #fff 0%, transparent 20%), radial-gradient(circle at 90% 80%, #fff 0%, transparent 20%); pointer-events: none;"></div>
-                        <h1 style="color: #ffffff; margin: 0; font-size: 36px; font-weight: 800; letter-spacing: 2px;">GESTE</h1>
-                      </div>
-                      
-                      <!-- Corpo Principal -->
-                      <div style="padding: 40px 30px;">
-                        <h2 style="color: #1a1a1a; font-size: 20px; margin-top: 0;">Olá, ${customerInfo.name || 'Cliente'}! Tudo bem? 👋</h2>
-                        <p style="font-size: 16px; line-height: 1.6; color: #4a5568;">Recebemos a sua mensagem e estamos passando para confirmar que a sua solicitação já está em nossas mãos.</p>
-                        
-                        <div style="background: #f8fafc; border-left: 4px solid #FF921C; padding: 20px; margin: 25px 0; border-radius: 0 8px 8px 0;">
-                          <h3 style="margin-top: 0; margin-bottom: 15px; font-size: 16px; color: #1a1a1a;">Aqui estão os detalhes do seu atendimento:</h3>
-                          <p style="margin: 8px 0; font-size: 15px;">🎫 <strong>Protocolo:</strong> #${protocolo}</p>
-                          <p style="margin: 8px 0; font-size: 15px;">📄 <strong>Status:</strong> Os documentos e informações que você enviou já estão em análise.</p>
-                          <p style="margin: 8px 0; font-size: 15px;">⏳ <strong>Prazo de resposta:</strong> Até 72 horas.</p>
-                        </div>
-                        
-                        <h3 style="font-size: 18px; color: #1a1a1a; margin-top: 30px; margin-bottom: 15px;">O que acontece agora?</h3>
-                        <ul style="list-style: none; padding: 0; margin: 0;">
-                          <li style="font-size: 15px; margin-bottom: 12px; color: #4a5568; display: flex; alignItems: flex-start;">
-                            <span style="color: #10b981; font-weight: bold; margin-right: 10px;">✓</span> Um de nossos especialistas vai avaliar o seu caso detalhadamente.
-                          </li>
-                          <li style="font-size: 15px; margin-bottom: 12px; color: #4a5568; display: flex; alignItems: flex-start;">
-                            <span style="color: #10b981; font-weight: bold; margin-right: 10px;">✓</span> Vamos buscar a melhor e mais rápida solução para a sua dúvida ou problema.
-                          </li>
-                          <li style="font-size: 15px; margin-bottom: 12px; color: #4a5568; display: flex; alignItems: flex-start;">
-                            <span style="color: #10b981; font-weight: bold; margin-right: 10px;">✓</span> Enviaremos o retorno diretamente para este e-mail.
-                          </li>
-                        </ul>
-                      </div>
-                      
-                      <!-- Call to Action Block (Dark Area) -->
-                      <div style="background-color: #0f172a; padding: 40px 30px; text-align: center;">
-                        <p style="color: #f8fafc; font-size: 16px; font-weight: 500; margin-top: 0; margin-bottom: 25px;">👉 Esqueceu de enviar alguma informação ou anexo?</p>
-                        <a href="https://geste.app.br" style="background-color: #eab308; color: #0f172a; text-decoration: none; padding: 14px 32px; border-radius: 8px; font-weight: 700; font-size: 16px; display: inline-block; box-shadow: 0 4px 6px rgba(234, 179, 8, 0.25); text-transform: uppercase; letter-spacing: 0.5px;">ATUALIZAR MEU CHAMADO</a>
-                      </div>
-                      
-                      <!-- Conclusão -->
-                      <div style="padding: 30px;">
-                        <p style="font-size: 15px; line-height: 1.6; color: #4a5568;">Dentro de alguns instantes, alguém da nossa equipe entrará em contato. Fique de olho na sua caixa de entrada (e na pasta de spam, por precaução)!</p>
-                        <p style="font-size: 15px; font-weight: bold; color: #1a1a1a; margin-top: 20px;">Até breve 🚀</p>
-                      </div>
-                      
-                      <!-- Footer -->
-                      <div style="background-color: #f8fafc; padding: 30px; text-align: center; border-top: 1px solid #e2e8f0;">
-                        <h2 style="color: #FF921C; margin: 0 0 10px 0; font-size: 24px; font-weight: 800;">GESTE</h2>
-                        <a href="https://geste.app.br" style="color: #64748b; text-decoration: none; font-size: 14px; font-weight: 500;">www.geste.app.br</a>
-                        
-                        <!-- Redes Sociais Simbólicas -->
-                        <div style="margin: 20px 0;">
-                          <span style="display: inline-block; width: 32px; height: 32px; line-height: 32px; background: #0f172a; color: white; border-radius: 50%; margin: 0 5px; font-weight: bold; font-size: 14px;">In</span>
-                          <span style="display: inline-block; width: 32px; height: 32px; line-height: 32px; background: #0f172a; color: white; border-radius: 50%; margin: 0 5px; font-weight: bold; font-size: 14px;">Fb</span>
-                          <span style="display: inline-block; width: 32px; height: 32px; line-height: 32px; background: #0f172a; color: white; border-radius: 50%; margin: 0 5px; font-weight: bold; font-size: 14px;">Ig</span>
-                        </div>
-                        
-                        <p style="color: #94a3b8; font-size: 12px; margin: 15px 0 0 0;">Copyright © 2026 GESTE | <a href="#" style="color: #64748b; text-decoration: underline;">Política de Privacidade</a></p>
-                      </div>
-                    </div>
-                  `;
-                  
-                  await emailjs.send(
-                    'service_n2k30o9',
-                    'template_tht2nks',
-                    {
-                      to_email: customerInfo.email,
-                      subject: `Recebemos sua solicitação - Protocolo #${protocolo}`,
-                      html_message: autoReplyHtml
-                    },
-                    { publicKey: 'mNLHg4WMPI_KmzA8c' }
-                  ).catch(e => console.error("Erro no auto-reply", e));
-                }
+                  setIsSupportSending(true);
+                  try {
+                    const protocol = `CH-${Math.floor(100000 + Math.random() * 900000)}`;
+                    const nowIso = new Date().toISOString();
+                    const linkedDeal = supportOrderId ? deals.find(d => d.id === supportOrderId) : null;
+                    const storeCnpj = customerInfo?.cnpj || activeStoreCompany?.cnpj || '';
+                    const storeName = activeStoreCompany?.name || 'Loja';
 
-                alert("Mensagem enviada com sucesso! Um e-mail com o protocolo foi enviado para você.");
-                setSupportAttachment(null);
-                setShowSupportModal(false);
-                setSupportMessage('');
-              } catch (err) {
-                console.error("Erro ao enviar suporte:", err);
-                alert(`Erro ao enviar mensagem: ${err?.text || err?.message || JSON.stringify(err)}. Tente novamente mais tarde.`);
-              }
-              setIsSupportSending(false);
-            }}>
-              <div className="form-group" style={{ marginBottom: '1.5rem' }}>
-                <label style={{ display: 'block', marginBottom: '0.5rem', color: 'var(--text-primary)', fontWeight: 'bold' }}>Enviar para:</label>
-                <div style={{ display: 'flex', gap: '1rem', marginTop: '0.5rem', padding: '10px', background: '#f5f5f5', borderRadius: '8px' }}>
-                  <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', cursor: 'pointer', color: 'var(--text-secondary)' }}>
-                    <input type="radio" name="supportTarget" value="loja" checked={supportTarget === 'loja'} onChange={() => setSupportTarget('loja')} />
-                    Loja (Dúvidas sobre produtos)
-                  </label>
-                  <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', cursor: 'pointer', color: 'var(--text-secondary)' }}>
-                    <input type="radio" name="supportTarget" value="geste" checked={supportTarget === 'geste'} onChange={() => setSupportTarget('geste')} />
-                    GESTE (Problemas na plataforma)
-                  </label>
-                </div>
-              </div>
+                    const ticketPayload = {
+                      protocol,
+                      companyCnpj: storeCnpj,
+                      companyName: storeName,
+                      category: supportCategory,
+                      dealId: linkedDeal?.id || '',
+                      dealValue: linkedDeal ? Number(linkedDeal.value || 0) : 0,
+                      dealSummary: linkedDeal?.products ? linkedDeal.products.map(p => `${p.quantity}x ${p.name}`).join(', ') : '',
+                      dealMpPaymentId: linkedDeal?.mpPaymentId || '',
+                      customerUid: customerInfo?.uid || auth.currentUser?.uid || '',
+                      customerName: customerInfo?.name || 'Cliente',
+                      customerEmail: String(customerInfo?.email || auth.currentUser?.email || '').trim().toLowerCase(),
+                      customerPhone: customerInfo?.phone || '',
+                      message: supportMessage.trim(),
+                      attachment: supportAttachment || '',
+                      status: 'Aberto',
+                      priority: supportCategory === 'Cancelamento / Reembolso' || supportCategory === 'Relatar Falha ou Erro' ? 'Alta' : 'Normal',
+                      replies: [],
+                      createdAt: nowIso,
+                      updatedAt: nowIso,
+                    };
 
-              <div className="form-group" style={{ marginBottom: '1.5rem' }}>
-                <label>Sua Mensagem</label>
-                <textarea 
-                  required
-                  placeholder="Descreva aqui a sua dúvida, sugestão ou problema..."
-                  value={supportMessage}
-                  onChange={(e) => setSupportMessage(e.target.value)}
-                  style={{ width: '100%', minHeight: '120px', padding: '0.75rem', borderRadius: '8px', border: '1px solid #ddd', resize: 'vertical' }}
-                />
-                <div style={{ marginTop: '0.5rem', display: 'flex', alignItems: 'center' }}>
-                  <label style={{ cursor: 'pointer', display: 'flex', alignItems: 'center', color: supportAttachment ? 'var(--primary-color)' : 'var(--text-secondary)' }}>
-                    <input type="file" accept="image/*" style={{ display: 'none' }} onChange={(e) => {
-                      const file = e.target.files[0];
-                      if (file) {
-                        if (file.size > 2 * 1024 * 1024) return alert('O arquivo deve ter no máximo 2MB');
-                        const reader = new FileReader();
-                        reader.onloadend = () => setSupportAttachment(reader.result);
-                        reader.readAsDataURL(file);
+                    const docRef = await addDoc(collection(db, 'support_tickets'), ticketPayload);
+
+                    // Se for relato de falha/erro, registra automaticamente no Monitor de Falhas da loja
+                    if (supportCategory === 'Relatar Falha ou Erro') {
+                      reportStoreIncident({
+                        module: 'Relato de Cliente',
+                        severity: 'Alta',
+                        title: `Erro relatado por ${customerInfo?.name || 'Cliente'} (${protocol})`,
+                        details: supportMessage.trim(),
+                        dealId: linkedDeal?.id || '',
+                        ticketId: docRef.id,
+                      });
+                    }
+
+                    // Notificação imediata no painel / APK da loja
+                    try {
+                      await addDoc(collection(db, 'admin_notifications'), {
+                        type: supportCategory === 'Cancelamento / Reembolso' ? 'cancellation' : 'support',
+                        title: `${supportCategory === 'Cancelamento / Reembolso' ? 'Pedido de Cancelamento' : 'Novo Chamado'} ${protocol}`,
+                        body: `${customerInfo?.name || 'Cliente'}: ${supportMessage.trim().slice(0, 120)}`,
+                        companyCnpj: storeCnpj,
+                        dealId: linkedDeal?.id || '',
+                        ticketId: docRef.id,
+                        createdAt: nowIso,
+                      });
+                    } catch {}
+
+                    // Envia e-mail transacional anti-spam pelo servidor (Resend) para a loja + protocolo para o cliente
+                    try {
+                      const notifyResp = await fetch('/api/store/support-notify', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                          ticketId: docRef.id,
+                          protocol,
+                          companyCnpj: storeCnpj,
+                          category: supportCategory,
+                          dealId: linkedDeal?.id || '',
+                          customerName: ticketPayload.customerName,
+                          customerEmail: ticketPayload.customerEmail,
+                          customerPhone: ticketPayload.customerPhone,
+                          message: ticketPayload.message,
+                          hasAttachment: Boolean(supportAttachment),
+                        }),
+                      });
+                      const notifyJson = await notifyResp.json().catch(() => ({}));
+                      // Fallback seguro via EmailJS apenas se RESEND_API_KEY ainda não foi configurada no Render
+                      if (notifyJson?.fallbackRequired) {
+                        const fallbackStoreEmail = notifyJson.storeEmailForFallback || users.find(u => u.companyCnpj === storeCnpj && (u.companyEmail || u.email))?.email || '';
+                        if (fallbackStoreEmail) {
+                          await emailjs.send(
+                            'service_n2k30o9',
+                            'template_tht2nks',
+                            {
+                              to_email: fallbackStoreEmail,
+                              subject: `[${supportCategory}] ${protocol} — ${ticketPayload.customerName}`,
+                              html_message: `<p><strong>Protocolo:</strong> ${protocol}</p><p><strong>Tipo:</strong> ${supportCategory}</p><p><strong>Cliente:</strong> ${ticketPayload.customerName} (${ticketPayload.customerEmail || 'sem e-mail'})</p>${linkedDeal ? `<p><strong>Pedido:</strong> #${linkedDeal.id.slice(-6)}</p>` : ''}<p><strong>Mensagem:</strong><br/>${ticketPayload.message}</p><p>Acesse adm.geste.app.br em <strong>Suporte e Falhas</strong> para responder.</p>`
+                            },
+                            { publicKey: 'mNLHg4WMPI_KmzA8c' }
+                          ).catch(() => {});
+                        }
+                        if (ticketPayload.customerEmail) {
+                          await emailjs.send(
+                            'service_n2k30o9',
+                            'template_tht2nks',
+                            {
+                              to_email: ticketPayload.customerEmail,
+                              subject: `Protocolo ${protocol} recebido — ${storeName}`,
+                              html_message: `<div style="font-family:Arial,sans-serif;color:#1f2937;max-width:560px;margin:0 auto;padding:20px;border:1px solid #e5e7eb;border-radius:10px;"><h2 style="color:#f97316;margin-top:0;">${storeName}</h2><p>Olá, <strong>${ticketPayload.customerName}</strong>.</p><p>Recebemos sua solicitação (<strong>${protocol}</strong> — ${supportCategory}) e ela já foi encaminhada diretamente para a equipe da <strong>${storeName}</strong>.</p><p>Você pode acompanhar a resposta em <strong>Suporte → Meus Chamados</strong> na sua conta.</p></div>`
+                            },
+                            { publicKey: 'mNLHg4WMPI_KmzA8c' }
+                          ).catch(() => {});
+                        }
                       }
-                    }} />
-                    <span style={{ fontSize: '1.2rem', marginRight: '0.5rem' }}>📎</span>
-                    {supportAttachment ? 'Imagem anexada com sucesso (Clique para trocar)' : 'Anexar uma imagem/comprovante'}
-                  </label>
-                </div>
-              </div>
+                    } catch (notifyErr) {
+                      console.warn('Aviso notificação de suporte:', notifyErr?.message || notifyErr);
+                    }
 
-              <div style={{ display: 'flex', gap: '1rem', justifyContent: 'flex-end' }}>
-                <button type="button" className="btn-secondary" onClick={() => setShowSupportModal(false)}>
-                  Cancelar
-                </button>
-                <button type="submit" className="btn-primary" disabled={isSupportSending}>
-                  {isSupportSending ? 'Enviando...' : 'Enviar Mensagem'}
-                </button>
+                    alert(`Chamado ${protocol} registrado com sucesso e encaminhado diretamente para ${storeName}! Você pode acompanhar a resposta em "Meus Chamados".`);
+                    setSupportAttachment(null);
+                    setSupportMessage('');
+                    setSupportOrderId('');
+                    setSupportModalTab('meus');
+                  } catch (err) {
+                    console.error('Erro ao registrar chamado:', err);
+                    reportStoreIncident({
+                      module: 'Suporte',
+                      severity: 'Alta',
+                      title: 'Erro ao registrar chamado de suporte do cliente',
+                      details: err?.message || String(err),
+                    });
+                    alert(`Erro ao registrar chamado: ${err?.message || 'tente novamente em instantes.'}`);
+                  }
+                  setIsSupportSending(false);
+                }}>
+                  <div className="form-group" style={{ marginBottom: '1rem' }}>
+                    <label style={{ display: 'block', marginBottom: '0.4rem', fontWeight: 700, fontSize: '0.86rem' }}>Qual é o assunto?</label>
+                    <select
+                      value={supportCategory}
+                      onChange={(e) => setSupportCategory(e.target.value)}
+                      style={{ width: '100%', padding: '0.68rem 0.85rem', borderRadius: '9px', border: '1px solid #cbd5e1', background: '#fff', fontSize: '0.9rem' }}
+                    >
+                      <option value="Dúvida sobre Produto ou Entrega">Dúvida sobre Produto ou Entrega</option>
+                      <option value="Cancelamento / Reembolso">Solicitar Cancelamento / Reembolso</option>
+                      <option value="Relatar Falha ou Erro">Relatar Falha ou Erro no Sistema</option>
+                      <option value="Outro">Outro Assunto</option>
+                    </select>
+                  </div>
+
+                  {deals.filter(isCustomerDeal).length > 0 && (
+                    <div className="form-group" style={{ marginBottom: '1rem' }}>
+                      <label style={{ display: 'block', marginBottom: '0.4rem', fontWeight: 700, fontSize: '0.86rem' }}>
+                        Pedido relacionado {supportCategory === 'Cancelamento / Reembolso' ? '(selecione o pedido)' : '(opcional)'}
+                      </label>
+                      <select
+                        value={supportOrderId}
+                        required={supportCategory === 'Cancelamento / Reembolso'}
+                        onChange={(e) => setSupportOrderId(e.target.value)}
+                        style={{ width: '100%', padding: '0.68rem 0.85rem', borderRadius: '9px', border: '1px solid #cbd5e1', background: '#fff', fontSize: '0.88rem' }}
+                      >
+                        <option value="">— Nenhum pedido específico —</option>
+                        {deals.filter(isCustomerDeal).sort((a, b) => new Date(b.date) - new Date(a.date)).map((d) => (
+                          <option key={d.id} value={d.id}>
+                            Pedido #{d.id.slice(-6)} · R$ {Number(d.value || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2 })} ({d.status === 'Perdido' ? 'Cancelado' : (d.shippingStatus || 'Em andamento')})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+
+                  {supportCategory === 'Cancelamento / Reembolso' && (
+                    <div style={{ background: '#fef2f2', border: '1px solid #fecaca', borderRadius: '10px', padding: '0.75rem 0.9rem', marginBottom: '1rem', fontSize: '0.8rem', color: '#991b1b', lineHeight: 1.45 }}>
+                      Sua solicitação de cancelamento será enviada diretamente para <strong>{activeStoreCompany?.name || 'a loja'}</strong>. Assim que aprovada, o estorno (quando pago online) e a confirmação serão enviados para o seu e-mail e aparecerão aqui.
+                    </div>
+                  )}
+
+                  <div className="form-group" style={{ marginBottom: '1.1rem' }}>
+                    <label style={{ display: 'block', marginBottom: '0.4rem', fontWeight: 700, fontSize: '0.86rem' }}>Descreva sua solicitação</label>
+                    <textarea
+                      required
+                      placeholder={supportCategory === 'Cancelamento / Reembolso' ? 'Informe o motivo do cancelamento...' : 'Descreva aqui sua dúvida, problema ou erro encontrado...'}
+                      value={supportMessage}
+                      onChange={(e) => setSupportMessage(e.target.value)}
+                      style={{ width: '100%', minHeight: '110px', padding: '0.75rem', borderRadius: '9px', border: '1px solid #cbd5e1', resize: 'vertical', fontSize: '0.9rem' }}
+                    />
+                    <div style={{ marginTop: '0.5rem', display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.5rem' }}>
+                      <label style={{ cursor: 'pointer', display: 'inline-flex', alignItems: 'center', fontSize: '0.84rem', color: supportAttachment ? 'var(--primary-color)' : 'var(--text-secondary)', fontWeight: 600 }}>
+                        <input type="file" accept="image/*" style={{ display: 'none' }} onChange={(e) => {
+                          const file = e.target.files[0];
+                          if (file) {
+                            if (file.size > 1.5 * 1024 * 1024) return alert('O arquivo deve ter no máximo 1,5MB');
+                            const reader = new FileReader();
+                            reader.onloadend = () => setSupportAttachment(reader.result);
+                            reader.readAsDataURL(file);
+                          }
+                        }} />
+                        <span style={{ fontSize: '1.05rem', marginRight: '0.4rem' }}>📎</span>
+                        {supportAttachment ? 'Imagem anexada (clique para trocar)' : 'Anexar foto ou comprovante (opcional)'}
+                      </label>
+                      {supportAttachment && (
+                        <button type="button" onClick={() => setSupportAttachment(null)} style={{ background: 'none', border: 'none', color: '#dc2626', fontSize: '0.78rem', cursor: 'pointer', fontWeight: 600 }}>
+                          Remover anexo
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div style={{ display: 'flex', gap: '0.75rem', justifyContent: 'flex-end' }}>
+                    <button type="button" className="btn-secondary" onClick={() => setShowSupportModal(false)}>
+                      Fechar
+                    </button>
+                    <button type="submit" className="btn-primary" disabled={isSupportSending}>
+                      {isSupportSending ? 'Enviando...' : 'Enviar para a Loja'}
+                    </button>
+                  </div>
+                </form>
+              </>
+            ) : (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
+                {mySupportTickets.length === 0 ? (
+                  <div style={{ textAlign: 'center', padding: '2rem 1rem', color: '#64748b', background: '#f8fafc', borderRadius: '12px', border: '1px dashed #cbd5e1' }}>
+                    Você ainda não abriu nenhum chamado nesta loja.
+                  </div>
+                ) : (
+                  mySupportTickets.map((tk) => {
+                    const stColor = tk.status === 'Resolvido' ? '#166534' : tk.status === 'Em Análise' ? '#92400e' : '#1d4ed8';
+                    const stBg = tk.status === 'Resolvido' ? '#dcfce7' : tk.status === 'Em Análise' ? '#fef3c7' : '#dbeafe';
+                    const replies = Array.isArray(tk.replies) ? tk.replies : [];
+                    return (
+                      <div key={tk.id} style={{ border: '1px solid #e2e8f0', borderRadius: '12px', padding: '0.95rem', background: '#ffffff' }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap', marginBottom: '0.45rem' }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+                            <strong style={{ fontSize: '0.9rem', color: '#0f172a' }}>{tk.protocol || `#${tk.id.slice(-6)}`}</strong>
+                            <span style={{ fontSize: '0.74rem', padding: '2px 8px', borderRadius: '999px', background: '#f1f5f9', color: '#334155', fontWeight: 600 }}>
+                              {tk.category}
+                            </span>
+                            {tk.dealId && (
+                              <span style={{ fontSize: '0.74rem', color: '#ea580c', fontWeight: 700 }}>Pedido #{String(tk.dealId).slice(-6)}</span>
+                            )}
+                          </div>
+                          <span style={{ fontSize: '0.74rem', fontWeight: 700, padding: '3px 9px', borderRadius: '999px', background: stBg, color: stColor }}>
+                            {tk.status || 'Aberto'}
+                          </span>
+                        </div>
+                        <div style={{ fontSize: '0.84rem', color: '#334155', lineHeight: 1.5, background: '#f8fafc', padding: '0.65rem 0.8rem', borderRadius: '8px', marginBottom: '0.6rem' }}>
+                          {tk.message}
+                        </div>
+                        {replies.length > 0 && (
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: '0.45rem', marginBottom: '0.65rem' }}>
+                            {replies.map((rp, i) => (
+                              <div key={i} style={{
+                                padding: '0.6rem 0.75rem', borderRadius: '8px', fontSize: '0.82rem', lineHeight: 1.45,
+                                background: rp.sender === 'loja' ? '#fff7ed' : '#f1f5f9',
+                                borderLeft: rp.sender === 'loja' ? '3px solid #f97316' : '3px solid #64748b'
+                              }}>
+                                <div style={{ fontSize: '0.72rem', fontWeight: 700, color: rp.sender === 'loja' ? '#c2410c' : '#475569', marginBottom: '0.2rem' }}>
+                                  {rp.sender === 'loja' ? (rp.authorName || activeStoreCompany?.name || 'Equipe da Loja') : 'Você'} · {rp.createdAt ? new Date(rp.createdAt).toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'short' }) : ''}
+                                </div>
+                                <div>{rp.message}</div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                        {tk.status !== 'Resolvido' && (
+                          <div style={{ display: 'flex', gap: '0.45rem', marginTop: '0.35rem' }}>
+                            <input
+                              type="text"
+                              placeholder="Adicionar resposta ou complemento..."
+                              value={ticketReplyDrafts[tk.id] || ''}
+                              onChange={(e) => setTicketReplyDrafts(prev => ({ ...prev, [tk.id]: e.target.value }))}
+                              style={{ flex: 1, padding: '0.5rem 0.7rem', borderRadius: '8px', border: '1px solid #cbd5e1', fontSize: '0.82rem' }}
+                            />
+                            <button
+                              type="button"
+                              disabled={isReplyingTicket === tk.id || !(ticketReplyDrafts[tk.id] || '').trim()}
+                              onClick={async () => {
+                                const msgText = (ticketReplyDrafts[tk.id] || '').trim();
+                                if (!msgText) return;
+                                setIsReplyingTicket(tk.id);
+                                try {
+                                  const nowIso = new Date().toISOString();
+                                  await updateDoc(doc(db, 'support_tickets', tk.id), {
+                                    replies: [...replies, { sender: 'cliente', authorName: customerInfo?.name || 'Cliente', message: msgText, createdAt: nowIso }],
+                                    updatedAt: nowIso,
+                                  });
+                                  setTicketReplyDrafts(prev => ({ ...prev, [tk.id]: '' }));
+                                } catch (rErr) {
+                                  alert('Não foi possível enviar sua resposta: ' + (rErr?.message || 'tente novamente.'));
+                                }
+                                setIsReplyingTicket('');
+                              }}
+                              style={{ padding: '0.5rem 0.85rem', borderRadius: '8px', border: 'none', background: 'var(--primary-color)', color: '#fff', fontWeight: 700, fontSize: '0.8rem', cursor: 'pointer' }}
+                            >
+                              {isReplyingTicket === tk.id ? '...' : 'Enviar'}
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })
+                )}
               </div>
-            </form>
+            )}
           </div>
         </div>
       )}
