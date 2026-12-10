@@ -950,6 +950,141 @@ app.post('/api/admin/reveal-customer-pii', async (req, res) => {
 });
 
 // =========================================================================
+// CRIAÇÃO DE CONTA DE CLIENTE PRESENCIAL (NA ABERTURA DE ORDEM DE SERVIÇO)
+// Permite que o cliente presencial já saia com e-mail e senha para acompanhar
+// sua OS e comprar no portal da loja — sem deslogar o gestor/atendente!
+// =========================================================================
+app.post('/api/admin/create-customer-account', async (req, res) => {
+  try {
+    if (!firebaseAdminAuth || !firebaseAdminDb) {
+      return res.status(503).json({ ok: false, error: 'Serviço administrativo do Firebase indisponível.' });
+    }
+    const authHeader = String(req.headers.authorization || '');
+    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    if (!idToken) {
+      return res.status(401).json({ ok: false, error: 'Sessão de atendimento não autenticada.' });
+    }
+
+    const decoded = await firebaseAdminAuth.verifyIdToken(idToken);
+    const staffEmail = String(decoded.email || '').trim().toLowerCase();
+    const staffSnap = await firebaseAdminDb.collection('users').doc(staffEmail).get();
+    if (!staffSnap.exists || staffSnap.data()?.approved === false) {
+      return res.status(403).json({ ok: false, error: 'Apenas equipe aprovada pode cadastrar cliente presencial.' });
+    }
+    const staffData = staffSnap.data() || {};
+
+    const { name, email, password, phone, cpf, address, companyCnpj, companyName } = req.body || {};
+    const cleanName = String(name || '').trim();
+    const cleanEmail = String(email || '').trim().toLowerCase();
+    const cleanPassword = String(password || '').trim();
+    const finalCnpj = String(companyCnpj || staffData.companyCnpj || '').trim();
+    const cnpjDigits = finalCnpj.replace(/\D/g, '');
+
+    if (!cleanName || !cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(cleanEmail)) {
+      return res.status(400).json({ ok: false, error: 'Informe um nome e e-mail válidos para criar o acesso do cliente.' });
+    }
+    if (cleanPassword && cleanPassword.length < 6) {
+      return res.status(400).json({ ok: false, error: 'A senha escolhida pelo cliente precisa ter no mínimo 6 caracteres.' });
+    }
+
+    let fbUser = null;
+    let createdNew = false;
+    try {
+      fbUser = await firebaseAdminAuth.getUserByEmail(cleanEmail);
+    } catch {
+      fbUser = null;
+    }
+
+    if (!fbUser) {
+      if (!cleanPassword) {
+        return res.status(400).json({ ok: false, error: 'Informe uma senha inicial (mín. 6 caracteres) para o cliente acessar o portal.' });
+      }
+      fbUser = await firebaseAdminAuth.createUser({
+        email: cleanEmail,
+        password: cleanPassword,
+        displayName: cleanName,
+        emailVerified: true,
+      });
+      createdNew = true;
+    }
+
+    const uid = fbUser.uid;
+    const cpfDigits = String(cpf || '').replace(/\D/g, '');
+    const formattedCpf = cpfDigits.length === 11
+      ? cpfDigits.replace(/(\d{3})(\d{3})(\d{3})(\d{2})/, '$1.$2.$3-$4')
+      : '';
+    const cpfMasked = formattedCpf ? maskCpf(cpfDigits) : '';
+    const phoneStr = String(phone || '').trim();
+    const phoneMasked = phoneStr ? maskPhone(phoneStr) : '';
+    const addrStr = String(address || '').trim();
+    const addressMasked = maskAddress(addrStr);
+    const nowIso = new Date().toISOString();
+
+    // Sela os dados sensíveis no cofre em camadas (2 coleções separadas)
+    const { vaultBlob, keyShard } = sealSplitEnvelope({
+      cpf: formattedCpf,
+      phone: phoneStr,
+      email: cleanEmail,
+      address: addrStr,
+    }, cnpjDigits);
+
+    const customerDoc = {
+      uid,
+      name: cleanName,
+      email: cleanEmail,
+      phone: phoneStr,
+      phoneMasked,
+      cpf: cpfMasked,
+      cpfMasked,
+      cpfEncrypted: formattedCpf ? encryptSensitive(formattedCpf) : '',
+      cpfHash: formattedCpf ? hashSensitive(cpfDigits) : '',
+      address: addrStr,
+      addressMasked,
+      piiSealed: true,
+      cnpj: finalCnpj,
+      companyName: String(companyName || staffData.company || ''),
+      emailVerifiedByOtp: true,
+      source: 'presencial_os',
+      updatedAt: nowIso,
+      createdAt: nowIso,
+    };
+
+    const batch = firebaseAdminDb.batch();
+    batch.set(firebaseAdminDb.collection('clientes').doc(uid), customerDoc, { merge: true });
+    batch.set(firebaseAdminDb.collection('customers').doc(uid), customerDoc, { merge: true });
+    if (cnpjDigits) {
+      batch.set(firebaseAdminDb.collection('lojas').doc(cnpjDigits).collection('clientes').doc(uid), customerDoc, { merge: true });
+    }
+    batch.set(firebaseAdminDb.collection('customer_pii_vault').doc(uid), {
+      uid,
+      companyCnpj: finalCnpj,
+      cnpjDigits,
+      ...vaultBlob,
+      updatedAt: nowIso,
+    }, { merge: true });
+    batch.set(firebaseAdminDb.collection('customer_key_shards').doc(uid), {
+      uid,
+      cnpjDigits,
+      ...keyShard,
+      updatedAt: nowIso,
+    }, { merge: true });
+    await batch.commit();
+
+    return res.json({
+      ok: true,
+      uid,
+      createdNew,
+      email: cleanEmail,
+      cpfMasked,
+      phoneMasked,
+    });
+  } catch (err) {
+    console.error('Erro create-customer-account:', err);
+    return res.status(500).json({ ok: false, error: err?.message || 'Erro ao criar conta de acesso do cliente.' });
+  }
+});
+
+// =========================================================================
 // SINCRONIZAÇÃO SEGURA PARA GOOGLE SHEETS (SUBSTITUI LEITURA ANÔNIMA 403)
 // Autenticada por token secreto X-Sheets-Sync-Token (SHEETS_SYNC_TOKEN no Render)
 // Retorna dados já mascarados conforme LGPD (zero CPF aberto, zero senha/dica)
