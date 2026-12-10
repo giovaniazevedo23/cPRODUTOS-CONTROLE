@@ -329,6 +329,7 @@ app.post('/api/auth/check-email-domain', async (req, res) => {
 });
 
 const ALLOWED_RESET_ORIGINS = [
+  'https://adm.geste.app.br',
   'https://painel.geste.app.br',
   'https://geste.app.br',
   'https://www.geste.app.br',
@@ -343,9 +344,9 @@ const ALLOWED_RESET_ORIGINS = [
 app.post('/api/auth/request-password-reset', async (req, res) => {
   try {
     const cleanEmail = String(req.body?.email || '').trim().toLowerCase();
-    const rawOrigin = String(req.body?.appOrigin || 'https://painel.geste.app.br').replace(/\/+$/, '');
+    const rawOrigin = String(req.body?.appOrigin || 'https://adm.geste.app.br').replace(/\/+$/, '');
     const isGesteSubdomain = /^https:\/\/[a-z0-9-]+\.geste\.app\.br$/i.test(rawOrigin);
-    const safeOrigin = (ALLOWED_RESET_ORIGINS.includes(rawOrigin) || isGesteSubdomain) ? rawOrigin : 'https://painel.geste.app.br';
+    const safeOrigin = (ALLOWED_RESET_ORIGINS.includes(rawOrigin) || isGesteSubdomain) ? rawOrigin : 'https://adm.geste.app.br';
 
     if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(cleanEmail)) {
       return res.status(400).json({ ok: false, error: 'Informe um endereço de e-mail válido.' });
@@ -586,10 +587,21 @@ async function resolveStoreMpToken(companyCnpj, paymentScope) {
       : { token: MP_ACCESS_TOKEN, source: 'platform', cnpjDigits };
   }
   try {
-    const snap = await firebaseAdminDb.collection('company_payment_secrets').doc(cnpjDigits).get();
-    if (snap.exists) {
-      const data = snap.data() || {};
-      const decrypted = decryptSensitive(data.mpAccessTokenEncrypted || '');
+    const [secretSnap, shardSnap] = await Promise.all([
+      firebaseAdminDb.collection('company_payment_secrets').doc(cnpjDigits).get(),
+      firebaseAdminDb.collection('company_payment_key_shards').doc(cnpjDigits).get(),
+    ]);
+    if (secretSnap.exists) {
+      const data = secretSnap.data() || {};
+      let decrypted = '';
+      // Preferência v2: Cofre dividido em 2 coleções (Envelope AES-256-GCM + HKDF por CNPJ)
+      if (data.v === 2 && shardSnap.exists) {
+        const unsealed = unsealSplitEnvelope(data, shardSnap.data() || {}, cnpjDigits);
+        decrypted = String(unsealed?.mpAccessToken || '');
+      } else if (data.mpAccessTokenEncrypted) {
+        // Retrocompatibilidade com registros anteriores à migração v2
+        decrypted = decryptSensitive(data.mpAccessTokenEncrypted || '');
+      }
       if (decrypted) {
         storeMpTokenCache.set(cnpjDigits, { token: decrypted, expiresAt: Date.now() + STORE_MP_CACHE_TTL_MS });
         return { token: decrypted, source: 'store', cnpjDigits };
@@ -648,18 +660,40 @@ app.post('/api/admin/save-store-payment-config', async (req, res) => {
     const tokenHint = `${cleanAccessToken.slice(0, 12)}••••${cleanAccessToken.slice(-4)}`;
     const nowIso = new Date().toISOString();
 
-    await firebaseAdminDb.collection('company_payment_secrets').doc(cnpjDigits).set({
+    // Criptografia empresarial em 2 partes independentes (AES-256-GCM + HKDF-SHA256 derivada do CNPJ)
+    const { vaultBlob, keyShard } = sealSplitEnvelope({
       companyCnpj: formattedCnpj,
-      cnpjDigits,
-      mpAccessTokenEncrypted: encryptSensitive(cleanAccessToken),
+      mpAccessToken: cleanAccessToken,
       mpPublicKey: cleanPublicKey,
       mpAccountHolder: accountHolder,
       mpUserId: String(mpUser.id || ''),
       mpEmail: String(mpUser.email || ''),
+      updatedBy: adminEmail,
+    }, cnpjDigits);
+
+    const vaultBatch = firebaseAdminDb.batch();
+    vaultBatch.set(firebaseAdminDb.collection('company_payment_secrets').doc(cnpjDigits), {
+      cnpjDigits,
       mpIsSandbox: isSandbox,
+      ...vaultBlob,
       updatedAt: nowIso,
       updatedBy: adminEmail,
-    }, { merge: true });
+    });
+    vaultBatch.set(firebaseAdminDb.collection('company_payment_key_shards').doc(cnpjDigits), {
+      cnpjDigits,
+      ...keyShard,
+      updatedAt: nowIso,
+    });
+    await vaultBatch.commit();
+
+    try {
+      await firebaseAdminDb.collection('security_audit_logs').add({
+        action: 'SAVE_COMPANY_PAYMENT_VAULT_V2',
+        actorEmail: adminEmail,
+        companyCnpj: formattedCnpj,
+        at: nowIso,
+      });
+    } catch {}
 
     await updateCompanyPublicPaymentFields(cnpjDigits, {
       mpPublicKey: cleanPublicKey,
@@ -697,7 +731,18 @@ app.post('/api/admin/remove-store-payment-config', async (req, res) => {
     const { adminEmail, cnpjDigits } = await verifyStoreAdminRequest(req, companyCnpj);
     const nowIso = new Date().toISOString();
 
-    await firebaseAdminDb.collection('company_payment_secrets').doc(cnpjDigits).delete();
+    const delBatch = firebaseAdminDb.batch();
+    delBatch.delete(firebaseAdminDb.collection('company_payment_secrets').doc(cnpjDigits));
+    delBatch.delete(firebaseAdminDb.collection('company_payment_key_shards').doc(cnpjDigits));
+    await delBatch.commit();
+    try {
+      await firebaseAdminDb.collection('security_audit_logs').add({
+        action: 'REMOVE_COMPANY_PAYMENT_VAULT',
+        actorEmail: adminEmail,
+        companyCnpj: cnpjDigits,
+        at: nowIso,
+      });
+    } catch {}
     await updateCompanyPublicPaymentFields(cnpjDigits, {
       mpPublicKey: '',
       mpConfigured: false,
@@ -1028,6 +1073,66 @@ app.post('/api/sheets/sync-snapshot', async (req, res) => {
   }
 });
 
+// =========================================================================
+// VERIFICAÇÃO DE COTA DIÁRIA DE PEDIDOS POR PLANO (30/dia no Plano Básico)
+// Executada no servidor via Firebase Admin SDK sem expor pedidos de outros clientes
+// =========================================================================
+app.get('/api/store/daily-order-quota', async (req, res) => {
+  try {
+    const rawCnpj = String(req.query?.companyCnpj || '').trim();
+    const cnpjDigits = rawCnpj.replace(/\D/g, '');
+    if (!cnpjDigits || !firebaseAdminDb) {
+      return res.json({ ok: true, allowed: true, plan: 'completo', todayCount: 0, limit: null, allowsApps: true });
+    }
+
+    // Descobre o plano ativo da loja
+    const companiesSnap = await firebaseAdminDb.collection('companies').get();
+    let companyData = null;
+    companiesSnap.docs.forEach((d) => {
+      const data = d.data() || {};
+      const dDigits = String(data.cnpj || '').replace(/\D/g, '');
+      if (d.id === cnpjDigits || dDigits === cnpjDigits) {
+        companyData = data;
+      }
+    });
+
+    const rawPlan = String(companyData?.plan || 'completo').trim().toLowerCase();
+    const isFullPlan = rawPlan === 'completo' || rawPlan === 'infinito';
+    if (isFullPlan) {
+      return res.json({ ok: true, allowed: true, plan: 'completo', todayCount: 0, limit: null, allowsApps: true });
+    }
+
+    // Plano Básico: conta todos os pedidos (deals) da loja hoje no fuso de Brasília (America/Sao_Paulo)
+    const todayBr = new Date().toLocaleDateString('en-CA', { timeZone: 'America/Sao_Paulo' });
+    const dealsSnap = await firebaseAdminDb.collection('deals').get();
+    let todayCount = 0;
+    dealsSnap.docs.forEach((d) => {
+      const data = d.data() || {};
+      const dealCnpjDigits = String(data.companyCnpj || '').replace(/\D/g, '');
+      if (dealCnpjDigits !== cnpjDigits) return;
+      const dt = data.date || data.createdAt;
+      if (!dt) return;
+      try {
+        const dtBr = new Date(dt).toLocaleDateString('en-CA', { timeZone: 'America/Sao_Paulo' });
+        if (dtBr === todayBr) todayCount += 1;
+      } catch {}
+    });
+
+    const DAILY_BASIC_LIMIT = 30;
+    return res.json({
+      ok: true,
+      allowed: todayCount < DAILY_BASIC_LIMIT,
+      plan: 'basico',
+      todayCount,
+      limit: DAILY_BASIC_LIMIT,
+      allowsApps: false,
+    });
+  } catch (err) {
+    console.warn('Aviso /api/store/daily-order-quota:', err?.message || err);
+    return res.json({ ok: true, allowed: true, plan: 'basico', todayCount: 0, limit: 30, allowsApps: false });
+  }
+});
+
 // Webhook do Mercado Pago com validação de assinatura x-signature
 app.post('/api/mp-webhook', (req, res) => {
   try {
@@ -1111,6 +1216,7 @@ app.post('/api/infinitepay/create-link', async (req, res) => {
     if (typeof req.body?.customRedirectUrl === 'string') {
       const candidate = req.body.customRedirectUrl.trim();
       if (
+        candidate.startsWith('https://adm.geste.app.br/') ||
         candidate.startsWith('https://painel.geste.app.br/') ||
         candidate.startsWith('https://geste.app.br/') ||
         candidate.startsWith('https://www.geste.app.br/') ||

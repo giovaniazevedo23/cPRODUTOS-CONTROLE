@@ -1042,7 +1042,7 @@ function App() {
     const resetHtml = `
       <div style="font-family: 'Segoe UI', Arial, sans-serif; color: #1F2937; max-width: 560px; margin: 0 auto; background: #ffffff; border-radius: 16px; overflow: hidden; border: 1px solid #E5E7EB; box-shadow: 0 10px 28px rgba(15, 23, 42, 0.08);">
         <div style="background: linear-gradient(135deg, #FF921C 0%, #ECA427 100%); padding: 28px 24px; text-align: center; color: #ffffff;">
-          <img src="https://painel.geste.app.br/favicon.jpg" alt="GESTE Loja" style="width: 68px; height: 68px; border-radius: 16px; border: 3px solid rgba(255,255,255,0.85); margin-bottom: 10px; box-shadow: 0 4px 12px rgba(0,0,0,0.15);" />
+          <img src="https://adm.geste.app.br/favicon.jpg" alt="GESTE Loja" style="width: 68px; height: 68px; border-radius: 16px; border: 3px solid rgba(255,255,255,0.85); margin-bottom: 10px; box-shadow: 0 4px 12px rgba(0,0,0,0.15);" />
           <h1 style="margin: 0; font-size: 23px; font-weight: 800; letter-spacing: -0.01em;">GESTE Loja</h1>
           <p style="margin: 6px 0 0; font-size: 13px; opacity: 0.95;">Redefinição Segura de Senha</p>
         </div>
@@ -1406,7 +1406,7 @@ function App() {
     const otpHtml = `
       <div style="font-family: 'Segoe UI', Arial, sans-serif; color: #1F2937; max-width: 560px; margin: 0 auto; background: #ffffff; padding: 32px; border-radius: 14px; border-top: 5px solid #FF921C; box-shadow: 0 8px 24px rgba(0,0,0,0.08);">
         <div style="text-align: center; margin-bottom: 24px;">
-          <img src="https://painel.geste.app.br/favicon.jpg" alt="GESTE" style="width: 68px; height: 68px; border-radius: 14px; margin-bottom: 10px;" />
+          <img src="https://adm.geste.app.br/favicon.jpg" alt="GESTE" style="width: 68px; height: 68px; border-radius: 14px; margin-bottom: 10px;" />
           <h1 style="color: #FF921C; margin: 0; font-size: 24px; font-weight: 800;">GESTE Loja</h1>
           <p style="color: #64748B; font-size: 13px; margin: 4px 0 0;">Confirmação de E-mail</p>
         </div>
@@ -1918,8 +1918,22 @@ function App() {
     }
   };
 
-  // Gate progressivo do Checkout: verifica e-mail + exige CPF criptografado e endereço na 1ª compra
+  // Gate progressivo do Checkout: verifica limite diário do plano + e-mail + exige CPF criptografado e endereço na 1ª compra
   const startProtectedCheckout = async (mode) => {
+    const storeCnpjForQuota = customerInfo?.cnpj || cart?.[0]?.companyCnpj || '';
+    if (storeCnpjForQuota) {
+      try {
+        const quotaRes = await fetch(`/api/store/daily-order-quota?companyCnpj=${encodeURIComponent(storeCnpjForQuota)}`);
+        const quotaData = await quotaRes.json().catch(() => ({}));
+        if (quotaRes.ok && quotaData.allowed === false) {
+          alert('Esta loja atingiu o limite diário de pedidos online hoje. Tente novamente amanhã ou entre em contato diretamente com a loja.');
+          return;
+        }
+      } catch (qErr) {
+        console.warn('Aviso ao verificar cota diária da loja:', qErr);
+      }
+    }
+
     const verifiedByOtp = !!customerInfo?.emailVerifiedByOtp;
     if (auth.currentUser && !verifiedByOtp) {
       try {
@@ -3317,14 +3331,23 @@ function App() {
             </div>
           )}
 
-          <AppInstallBanner />
+          {(() => {
+            const loginComp = companies.find(c => (c.cnpj || '').replace(/\D/g, '') === String(loginForm.cnpj || '').replace(/\D/g, ''));
+            const p = String(loginComp?.plan || 'completo').toLowerCase();
+            return (p === 'completo' || p === 'infinito') ? <AppInstallBanner /> : null;
+          })()}
         </div>
       );
     }
 
+  const activeStorePlanRaw = String(
+    (companies.find(c => (c.cnpj || '').replace(/\D/g, '') === String(customerInfo?.cnpj || '').replace(/\D/g, ''))?.plan) || 'completo'
+  ).toLowerCase();
+  const storePlanAllowsApps = activeStorePlanRaw === 'completo' || activeStorePlanRaw === 'infinito';
+
   return (
     <div className={`loja-root-shell ${insideApp ? 'is-android-app' : ''}`}>
-      <AppInstallBanner />
+      {storePlanAllowsApps && <AppInstallBanner />}
 
       {/* AppBar Nativa da Loja: EXCLUSIVA do aplicativo Android (APK) */}
       {insideApp && (
