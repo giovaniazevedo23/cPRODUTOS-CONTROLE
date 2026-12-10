@@ -416,16 +416,20 @@ function App() {
   const [profileData, setProfileData] = useState({ name: '', email: '', phone: '', birthday: '', address: '', neighborhood: '', zip: '', city: '', state: '', profileImage: '' });
   const [showMyProfile, setShowMyProfile] = useState(false);
   const [showMeusPedidosModal, setShowMeusPedidosModal] = useState(false);
+  const DEFAULT_STORE_SLOTS = ['08:00', '09:00', '10:00', '11:00', '14:00', '15:00', '16:00', '17:00'];
   const [myServiceOrders, setMyServiceOrders] = useState([]);
   const [showMyServicesModal, setShowMyServicesModal] = useState(false);
   const [servicesModalTab, setServicesModalTab] = useState('lista'); // 'lista' | 'abrir'
   const [isSubmittingClientOs, setIsSubmittingClientOs] = useState(false);
+  const [bookedSlotsState, setBookedSlotsState] = useState({ loading: false, bookedSlots: [], nextTicketNumber: 1 });
+  const [osRatingDrafts, setOsRatingDrafts] = useState({}); // { [osId]: { stars, comment, saving } }
   const [clientOsForm, setClientOsForm] = useState({
     selectedProductId: '',
     serviceName: '',
     serviceDetails: '',
+    unitName: '',
     scheduledDate: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString().slice(0, 10),
-    scheduledTime: '09:00',
+    scheduledTime: '',
     address: '',
   });
   const [isUserMenuOpen, setIsUserMenuOpen] = useState(false);
@@ -2247,26 +2251,70 @@ function App() {
     if (!customerInfo) return;
     const svcName = (clientOsForm.serviceName || '').trim();
     if (!svcName) {
-      alert('Informe qual serviço você deseja solicitar ou agendar.');
+      alert('Selecione qual serviço você precisa.');
       return;
     }
+    const storeUnitsList = Array.isArray(activeStoreCompany?.serviceUnits) ? activeStoreCompany.serviceUnits : [];
+    const chosenUnit = (clientOsForm.unitName || '').trim() || (storeUnitsList.length === 1 ? storeUnitsList[0].name : '');
+    if (storeUnitsList.length > 0 && !chosenUnit) {
+      alert('Selecione a unidade de atendimento.');
+      return;
+    }
+    if (!clientOsForm.scheduledDate) {
+      alert('Selecione a data do agendamento.');
+      return;
+    }
+    if (!clientOsForm.scheduledTime) {
+      alert('Selecione um horário disponível para o atendimento.');
+      return;
+    }
+
     setIsSubmittingClientOs(true);
     try {
+      // Verifica em tempo real no servidor se o horário ainda está disponível e obtém a próxima Senha sequencial do dia
+      let nextTicketNum = bookedSlotsState.nextTicketNumber || 1;
+      try {
+        const checkParams = new URLSearchParams({
+          companyCnpj: customerInfo.cnpj || '',
+          date: clientOsForm.scheduledDate,
+          unit: chosenUnit,
+        });
+        const slotRes = await fetch(`/api/store/booked-slots?${checkParams.toString()}`);
+        const slotJson = await slotRes.json().catch(() => ({}));
+        if (slotRes.ok && slotJson.ok) {
+          if (Array.isArray(slotJson.bookedSlots) && slotJson.bookedSlots.includes(clientOsForm.scheduledTime)) {
+            setBookedSlotsState({ loading: false, bookedSlots: slotJson.bookedSlots, nextTicketNumber: slotJson.nextTicketNumber || 1 });
+            setClientOsForm(prev => ({ ...prev, scheduledTime: '' }));
+            alert('Este horário acabou de ser reservado por outro cliente. Escolha outro horário disponível.');
+            setIsSubmittingClientOs(false);
+            return;
+          }
+          if (slotJson.nextTicketNumber) nextTicketNum = Number(slotJson.nextTicketNumber);
+        }
+      } catch {}
+
       const nowIso = new Date().toISOString();
       const osId = `OS-${Date.now()}`;
       const osNumber = `OS-${String(Date.now()).slice(-6)}`;
+      const queueTicket = `S-${String(nextTicketNum).padStart(3, '0')}`;
+
       const chosenProd = clientOsForm.selectedProductId
         ? catalog.find(it => it.id === clientOsForm.selectedProductId)
         : null;
+      const storeServiceTypes = Array.isArray(activeStoreCompany?.serviceTypes) ? activeStoreCompany.serviceTypes : [];
+      const chosenType = storeServiceTypes.find(st => st.name === svcName);
+      const chosenUnitObj = storeUnitsList.find(u => u.name === chosenUnit);
+
       const estimatedVal = chosenProd
         ? Number(chosenProd.price || 0) + (chosenProd.includesService ? Number(chosenProd.servicePrice || 0) : 0)
-        : 0;
-      const fullAddr = (clientOsForm.address || '').trim() ||
+        : Number(chosenType?.price || 0);
+      const fullAddr = chosenUnitObj?.address || (clientOsForm.address || '').trim() ||
         [customerInfo.address, customerInfo.neighborhood, customerInfo.city, customerInfo.state, customerInfo.zip].filter(Boolean).join(', ');
 
       const osDoc = stripUndefined({
         id: osId,
         osNumber,
+        queueTicket,
         companyCnpj: customerInfo.cnpj || '',
         origin: 'Loja Online',
         status: 'Agendada',
@@ -2278,11 +2326,13 @@ function App() {
         customerEmail: String(customerInfo.email || auth.currentUser?.email || '').trim().toLowerCase(),
         customerCpf: customerInfo.cpfMasked || maskCpfLocal(customerInfo.cpf) || '',
         customerAddress: fullAddr,
+        unitName: chosenUnit,
         productId: chosenProd?.id || '',
         productSku: chosenProd?.sku || '',
-        productName: chosenProd?.name || 'Solicitação de Serviço',
+        productName: chosenProd?.name || 'Atendimento de Serviço',
         serviceName: svcName,
         serviceDetails: (clientOsForm.serviceDetails || '').trim(),
+        serviceReport: '',
         scheduledDate: clientOsForm.scheduledDate || '',
         scheduledTime: clientOsForm.scheduledTime || '',
         totalValue: estimatedVal,
@@ -2300,8 +2350,8 @@ function App() {
           : 'A combinar';
         await addDoc(collection(db, 'admin_notifications'), {
           type: 'sale',
-          title: `Nova OS ${osNumber} solicitada pelo cliente`,
-          body: `${customerInfo.name || 'Cliente'} agendou "${svcName}" para ${schedStr} (Pagamento na Hora).`,
+          title: `Novo Serviço ${osNumber} (Senha ${queueTicket})`,
+          body: `${customerInfo.name || 'Cliente'} agendou "${svcName}"${chosenUnit ? ` na unidade ${chosenUnit}` : ''} para ${schedStr}.`,
           companyCnpj: customerInfo.cnpj || '',
           osNumber,
           createdAt: nowIso,
@@ -2313,17 +2363,45 @@ function App() {
         selectedProductId: '',
         serviceName: '',
         serviceDetails: '',
+        unitName: storeUnitsList[0]?.name || '',
         scheduledDate: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString().slice(0, 10),
-        scheduledTime: '09:00',
+        scheduledTime: '',
         address: '',
       });
       setServicesModalTab('lista');
-      alert(`Ordem de Serviço ${osNumber} aberta com sucesso! Acompanhe o andamento aqui em "Meus Serviços". O pagamento será feito na hora do atendimento.`);
+      alert(`Agendamento confirmado! Sua senha de atendimento é ${queueTicket} (${osNumber}). O pagamento será feito na hora do serviço.`);
     } catch (err) {
       console.error('Erro ao abrir OS pelo portal do cliente:', err);
       alert('Não foi possível abrir o agendamento agora. Tente novamente.');
     } finally {
       setIsSubmittingClientOs(false);
+    }
+  };
+
+  const handleSubmitServiceRating = async (osId) => {
+    const draft = osRatingDrafts[osId];
+    if (!draft || !draft.stars) {
+      alert('Selecione de 1 a 5 estrelas para enviar sua avaliação.');
+      return;
+    }
+    setOsRatingDrafts(prev => ({ ...prev, [osId]: { ...draft, saving: true } }));
+    try {
+      const nowIso = new Date().toISOString();
+      await updateDoc(doc(db, 'service_orders', osId), {
+        rating: Number(draft.stars),
+        ratingComment: (draft.comment || '').trim(),
+        ratedAt: nowIso,
+        updatedAt: nowIso,
+      });
+      setOsRatingDrafts(prev => {
+        const next = { ...prev };
+        delete next[osId];
+        return next;
+      });
+    } catch (err) {
+      console.error('Erro ao avaliar serviço:', err);
+      alert('Não foi possível enviar sua avaliação agora. Tente novamente.');
+      setOsRatingDrafts(prev => ({ ...prev, [osId]: { ...draft, saving: false } }));
     }
   };
 
@@ -2905,6 +2983,37 @@ function App() {
   const effectiveMpPublicKey = (activeStoreCompany?.mpConfigured && activeStoreCompany?.mpPublicKey)
     ? activeStoreCompany.mpPublicKey
     : MP_PUBLIC_KEY;
+
+  // Carrega horários já ocupados para a data/unidade selecionadas no agendamento de serviço
+  useEffect(() => {
+    if (!showMyServicesModal || servicesModalTab !== 'abrir') return;
+    if (!activeStoreCnpj || !clientOsForm.scheduledDate) return;
+    let cancelled = false;
+    const storeUnits = Array.isArray(activeStoreCompany?.serviceUnits) ? activeStoreCompany.serviceUnits : [];
+    const effectiveUnit = clientOsForm.unitName || (storeUnits.length === 1 ? storeUnits[0].name : '');
+    if (storeUnits.length === 1 && !clientOsForm.unitName) {
+      setClientOsForm(prev => ({ ...prev, unitName: storeUnits[0].name }));
+    }
+    setBookedSlotsState(prev => ({ ...prev, loading: true }));
+    const params = new URLSearchParams({
+      companyCnpj: activeStoreCnpj,
+      date: clientOsForm.scheduledDate,
+      unit: effectiveUnit,
+    });
+    fetch(`/api/store/booked-slots?${params.toString()}`)
+      .then(r => r.json())
+      .then(data => {
+        if (cancelled) return;
+        const booked = Array.isArray(data?.bookedSlots) ? data.bookedSlots : [];
+        const nextNum = Number(data?.nextTicketNumber || 1);
+        setBookedSlotsState({ loading: false, bookedSlots: booked, nextTicketNumber: nextNum });
+        setClientOsForm(prev => (prev.scheduledTime && booked.includes(prev.scheduledTime) ? { ...prev, scheduledTime: '' } : prev));
+      })
+      .catch(() => {
+        if (!cancelled) setBookedSlotsState(prev => ({ ...prev, loading: false }));
+      });
+    return () => { cancelled = true; };
+  }, [showMyServicesModal, servicesModalTab, activeStoreCnpj, clientOsForm.scheduledDate, clientOsForm.unitName, activeStoreCompany?.id]);
 
   useEffect(() => {
     if (!showMpCardForm) {
@@ -3802,14 +3911,14 @@ function App() {
                     padding: '0.75rem 1rem', fontSize: '0.9rem', color: '#333', cursor: 'pointer',
                     display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.75rem'
                   }}
-                  onMouseOver={(e) => e.target.style.background = '#f5f5f5'}
-                  onMouseOut={(e) => e.target.style.background = 'transparent'}
+                  onMouseOver={(e) => e.currentTarget.style.background = '#f5f5f5'}
+                  onMouseOut={(e) => e.currentTarget.style.background = 'transparent'}
                 >
                   <span style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
-                    <Wrench size={18} style={{ opacity: 0.75, color: '#2563eb' }} /> Serviços &amp; Minhas OS
+                    <Wrench size={18} style={{ opacity: 0.7 }} /> Meus Serviços
                   </span>
                   {myServiceOrders.filter(o => o.status === 'Agendada' || o.status === 'Em Execução').length > 0 && (
-                    <span style={{ fontSize: '0.7rem', fontWeight: 800, background: '#eff6ff', color: '#1d4ed8', padding: '1px 7px', borderRadius: '999px' }}>
+                    <span style={{ fontSize: '0.7rem', fontWeight: 800, background: '#fff7ed', color: '#c2410c', padding: '1px 7px', borderRadius: '999px' }}>
                       {myServiceOrders.filter(o => o.status === 'Agendada' || o.status === 'Em Execução').length}
                     </span>
                   )}
@@ -3895,17 +4004,6 @@ function App() {
           </div>
           <div onClick={() => { setActiveTab('sugestoes'); setSelectedCategory(''); }} style={{ cursor: 'pointer', fontWeight: activeTab === 'sugestoes' ? 'bold' : 'normal', display: 'flex', alignItems: 'center', gap: '4px' }}>
             Sugestões
-          </div>
-          <div
-            onClick={() => { setServicesModalTab('lista'); setShowMyServicesModal(true); }}
-            style={{ cursor: 'pointer', fontWeight: 700, display: 'flex', alignItems: 'center', gap: '5px', color: '#1d4ed8', background: '#eff6ff', padding: '0.25rem 0.65rem', borderRadius: '999px', border: '1px solid #bfdbfe' }}
-          >
-            <Wrench size={14} /> Serviços / OS
-            {myServiceOrders.filter(o => o.status === 'Agendada' || o.status === 'Em Execução').length > 0 && (
-              <span style={{ background: '#2563eb', color: '#fff', fontSize: '0.68rem', padding: '0 6px', borderRadius: '999px' }}>
-                {myServiceOrders.filter(o => o.status === 'Agendada' || o.status === 'Em Execução').length}
-              </span>
-            )}
           </div>
         </div>
 
@@ -4094,12 +4192,12 @@ function App() {
               </button>
 
               <button type="button" className="loja-hub-tile" onClick={() => { setServicesModalTab('lista'); setShowMyServicesModal(true); }}>
-                <div className="loja-hub-tile-icon" style={{ color: '#2563eb' }}>
+                <div className="loja-hub-tile-icon">
                   <Wrench size={22} />
                 </div>
-                <div className="loja-hub-tile-title">Serviços &amp; OS</div>
+                <div className="loja-hub-tile-title">Meus Serviços</div>
                 <div className="loja-hub-tile-sub">
-                  {myServiceOrders.length > 0 ? `${myServiceOrders.length} ordem(ns)` : 'Agendar / Ver OS'}
+                  {myServiceOrders.length > 0 ? `${myServiceOrders.length} serviço(s)` : 'Agendar e histórico'}
                 </div>
               </button>
 
@@ -6412,8 +6510,16 @@ function App() {
         </div>
       )}
 
-      {/* ===== Modal: Portal de Serviços & Minhas Ordens de Serviço (Acompanhamento + Abertura) ===== */}
-      {showMyServicesModal && (
+      {/* ===== Modal: Portal de Serviços (Histórico, Senha, Unidades, Horários Dinâmicos e Avaliação) ===== */}
+      {showMyServicesModal && (() => {
+        const storeUnits = Array.isArray(activeStoreCompany?.serviceUnits) ? activeStoreCompany.serviceUnits : [];
+        const storeServiceTypes = Array.isArray(activeStoreCompany?.serviceTypes) ? activeStoreCompany.serviceTypes : [];
+        const configuredSlots = Array.isArray(activeStoreCompany?.serviceTimeSlots) && activeStoreCompany.serviceTimeSlots.length > 0
+          ? activeStoreCompany.serviceTimeSlots
+          : DEFAULT_STORE_SLOTS;
+        const availableSlots = configuredSlots.filter(slot => !bookedSlotsState.bookedSlots.includes(slot));
+
+        return (
         <div className="modal-overlay" style={{ zIndex: 1250 }} onClick={() => setShowMyServicesModal(false)}>
           <div
             className="modal-content glass-panel"
@@ -6422,30 +6528,30 @@ function App() {
           >
             <div style={{ padding: '1.15rem 1.4rem', borderBottom: '1px solid #e2e8f0', background: '#ffffff', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.75rem', flexShrink: 0 }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
-                <div style={{ width: '36px', height: '36px', borderRadius: '10px', background: '#eff6ff', color: '#2563eb', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+                <div style={{ width: '36px', height: '36px', borderRadius: '10px', background: '#fff7ed', color: '#ea580c', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
                   <Wrench size={19} />
                 </div>
                 <div>
-                  <h2 style={{ margin: 0, fontSize: '1.1rem', color: '#0f172a' }}>Portal de Serviços &amp; Ordens de Serviço</h2>
-                  <div style={{ fontSize: '0.76rem', color: '#64748b' }}>Acompanhe o andamento dos seus serviços ou solicite um novo agendamento</div>
+                  <h2 style={{ margin: 0, fontSize: '1.1rem', color: '#0f172a' }}>Meus Serviços &amp; Agendamentos</h2>
+                  <div style={{ fontSize: '0.76rem', color: '#64748b' }}>Acompanhe tudo o que foi feito nos seus atendimentos ou agende um horário</div>
                 </div>
               </div>
               <button className="close-btn" onClick={() => setShowMyServicesModal(false)}>×</button>
             </div>
 
-            {/* Abas internas: Minhas OS vs Solicitar Novo Serviço */}
+            {/* Abas internas: Meus Serviços vs Agendar Serviço */}
             <div style={{ display: 'flex', gap: '0.5rem', padding: '0.85rem 1.4rem 0.65rem', background: '#f8fafc', borderBottom: '1px solid #e2e8f0', flexShrink: 0 }}>
               <button
                 type="button"
                 onClick={() => setServicesModalTab('lista')}
                 style={{
                   flex: 1, padding: '0.6rem 0.85rem', borderRadius: '10px', fontSize: '0.84rem', fontWeight: 700, cursor: 'pointer',
-                  border: servicesModalTab === 'lista' ? '1px solid #2563eb' : '1px solid #cbd5e1',
-                  background: servicesModalTab === 'lista' ? '#2563eb' : '#ffffff',
+                  border: servicesModalTab === 'lista' ? '1px solid #0f172a' : '1px solid #cbd5e1',
+                  background: servicesModalTab === 'lista' ? '#0f172a' : '#ffffff',
                   color: servicesModalTab === 'lista' ? '#ffffff' : '#334155'
                 }}
               >
-                Minhas OS ({myServiceOrders.length})
+                Histórico de Serviços ({myServiceOrders.length})
               </button>
               <button
                 type="button"
@@ -6457,7 +6563,7 @@ function App() {
                   color: servicesModalTab === 'abrir' ? '#ffffff' : '#334155'
                 }}
               >
-                + Solicitar / Agendar Serviço
+                + Agendar Serviço
               </button>
             </div>
 
@@ -6466,10 +6572,10 @@ function App() {
                 myServiceOrders.length === 0 ? (
                   <div style={{ textAlign: 'center', padding: '2.25rem 1rem', color: '#64748b' }}>
                     <div style={{ fontWeight: 800, fontSize: '1rem', color: '#0f172a', marginBottom: '0.35rem' }}>
-                      Você ainda não possui Ordens de Serviço nesta loja
+                      Você ainda não possui serviços registrados nesta loja
                     </div>
                     <p style={{ fontSize: '0.84rem', margin: '0 0 1.1rem 0' }}>
-                      Serviços agendados na loja online ou abertos presencialmente no balcão aparecem aqui automaticamente em tempo real.
+                      Agendamentos feitos por aqui ou atendimentos abertos presencialmente na loja aparecem neste histórico com senha e detalhamento completo.
                     </p>
                     <button
                       type="button"
@@ -6488,13 +6594,20 @@ function App() {
                       const schedLabel = os.scheduledDate
                         ? `${os.scheduledDate.split('-').reverse().join('/')}${os.scheduledTime ? ` às ${os.scheduledTime}` : ''}`
                         : (os.scheduledTime || 'A combinar');
-                      const statusBg = st === 'Concluída' ? '#dcfce7' : st === 'Em Execução' ? '#dbeafe' : st === 'Cancelada' ? '#fee2e2' : '#fef3c7';
-                      const statusColor = st === 'Concluída' ? '#166534' : st === 'Em Execução' ? '#1d4ed8' : st === 'Cancelada' ? '#b91c1c' : '#92400e';
+                      const statusBg = st === 'Concluída' ? '#dcfce7' : st === 'Em Execução' ? '#fff7ed' : st === 'Cancelada' ? '#fee2e2' : '#fef3c7';
+                      const statusColor = st === 'Concluída' ? '#166534' : st === 'Em Execução' ? '#c2410c' : st === 'Cancelada' ? '#b91c1c' : '#92400e';
+                      const ratingDraft = osRatingDrafts[os.id] || { stars: 0, comment: '', saving: false };
+
                       return (
-                        <div key={os.id} style={{ background: '#ffffff', border: '1px solid #e2e8f0', borderLeft: `4px solid ${statusColor}`, borderRadius: '14px', padding: '1rem 1.15rem', display: 'flex', flexDirection: 'column', gap: '0.6rem' }}>
+                        <div key={os.id} style={{ background: '#ffffff', border: '1px solid #e2e8f0', borderLeft: `4px solid ${statusColor}`, borderRadius: '14px', padding: '1rem 1.15rem', display: 'flex', flexDirection: 'column', gap: '0.65rem' }}>
                           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.45rem' }}>
-                            <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
                               <strong style={{ fontSize: '0.95rem', color: '#0f172a' }}>{os.osNumber || `OS-${String(os.id).slice(-6)}`}</strong>
+                              {os.queueTicket && (
+                                <span style={{ fontSize: '0.73rem', fontWeight: 900, padding: '2px 9px', borderRadius: '999px', background: '#fff7ed', color: '#c2410c', border: '1px solid #fed7aa' }}>
+                                  Senha {os.queueTicket}
+                                </span>
+                              )}
                               <span style={{ fontSize: '0.68rem', fontWeight: 700, padding: '2px 8px', borderRadius: '999px', background: '#f1f5f9', color: '#475569' }}>
                                 {os.origin || 'Loja'}
                               </span>
@@ -6507,10 +6620,10 @@ function App() {
                           {/* Barra de progresso visual das etapas */}
                           {st !== 'Cancelada' && (
                             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '0.35rem', marginTop: '0.1rem' }}>
-                              {['1. Agendada', '2. Em Execução', '3. Concluída'].map((label, idx) => {
+                              {['1. Agendado', '2. Em Execução', '3. Concluído'].map((label, idx) => {
                                 const reached = stepIndex >= idx + 1;
                                 return (
-                                  <div key={label} style={{ textAlign: 'center', padding: '0.32rem 0.4rem', borderRadius: '7px', fontSize: '0.7rem', fontWeight: 700, background: reached ? '#eff6ff' : '#f8fafc', color: reached ? '#1d4ed8' : '#94a3b8', border: `1px solid ${reached ? '#93c5fd' : '#e2e8f0'}` }}>
+                                  <div key={label} style={{ textAlign: 'center', padding: '0.32rem 0.4rem', borderRadius: '7px', fontSize: '0.7rem', fontWeight: 700, background: reached ? '#fff7ed' : '#f8fafc', color: reached ? '#c2410c' : '#94a3b8', border: `1px solid ${reached ? '#fdba74' : '#e2e8f0'}` }}>
                                     {label}
                                   </div>
                                 );
@@ -6520,17 +6633,80 @@ function App() {
 
                           <div style={{ fontSize: '0.84rem', color: '#334155', lineHeight: 1.5 }}>
                             <div><strong>Serviço:</strong> {os.serviceName || 'Atendimento Técnico'}</div>
-                            {os.productName && <div><strong>Produto/Item:</strong> {os.productName}</div>}
+                            {os.unitName && (
+                              <div style={{ display: 'flex', alignItems: 'center', gap: '0.3rem' }}>
+                                <MapPin size={14} style={{ color: '#64748b' }} /> <strong>Unidade:</strong> {os.unitName}
+                              </div>
+                            )}
+                            {os.productName && os.productName !== 'Atendimento de Serviço' && (
+                              <div><strong>Material / Produto:</strong> {os.productName}</div>
+                            )}
                             <div style={{ display: 'flex', alignItems: 'center', gap: '0.35rem', color: '#c2410c', fontWeight: 700 }}>
                               <Calendar size={14} /> Agendamento: {schedLabel}
                             </div>
                             {os.technician && <div><strong>Responsável:</strong> {os.technician}</div>}
                             {os.serviceDetails && (
                               <div style={{ marginTop: '0.35rem', background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: '8px', padding: '0.5rem 0.7rem', fontSize: '0.79rem', color: '#475569' }}>
-                                {os.serviceDetails}
+                                <strong>Sua observação:</strong> {os.serviceDetails}
+                              </div>
+                            )}
+                            {os.serviceReport && (
+                              <div style={{ marginTop: '0.4rem', background: '#f0fdf4', border: '1px solid #bbf7d0', borderRadius: '8px', padding: '0.55rem 0.75rem', fontSize: '0.8rem', color: '#166534' }}>
+                                <strong>O que foi feito no seu material:</strong> {os.serviceReport}
                               </div>
                             )}
                           </div>
+
+                          {/* Avaliação do Serviço após Concluído */}
+                          {st === 'Concluída' && (
+                            Number(os.rating || 0) > 0 ? (
+                              <div style={{ background: '#fefce8', border: '1px solid #fde68a', borderRadius: '10px', padding: '0.6rem 0.8rem', fontSize: '0.8rem', color: '#92400e' }}>
+                                <strong>Sua avaliação:</strong> {'★'.repeat(Number(os.rating))}{'☆'.repeat(5 - Number(os.rating))} ({os.rating}/5)
+                                {os.ratingComment ? <div style={{ marginTop: '0.2rem', color: '#78350f' }}>&ldquo;{os.ratingComment}&rdquo;</div> : null}
+                              </div>
+                            ) : (
+                              <div style={{ background: '#fffaf5', border: '1px solid #fed7aa', borderRadius: '10px', padding: '0.75rem 0.85rem', display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                                <div style={{ fontSize: '0.8rem', fontWeight: 800, color: '#9a3412' }}>
+                                  Serviço finalizado! Como foi o atendimento?
+                                </div>
+                                <div style={{ display: 'flex', alignItems: 'center', gap: '0.25rem' }}>
+                                  {[1, 2, 3, 4, 5].map(star => (
+                                    <button
+                                      key={star}
+                                      type="button"
+                                      onClick={() => setOsRatingDrafts(prev => ({ ...prev, [os.id]: { ...ratingDraft, stars: star } }))}
+                                      style={{ background: 'none', border: 'none', cursor: 'pointer', padding: '0.1rem', color: star <= ratingDraft.stars ? '#f59e0b' : '#cbd5e1', fontSize: '1.35rem', lineHeight: 1 }}
+                                      aria-label={`${star} estrela(s)`}
+                                    >
+                                      ★
+                                    </button>
+                                  ))}
+                                  {ratingDraft.stars > 0 && (
+                                    <span style={{ fontSize: '0.75rem', fontWeight: 700, color: '#9a3412', marginLeft: '0.35rem' }}>
+                                      {ratingDraft.stars}/5
+                                    </span>
+                                  )}
+                                </div>
+                                <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}>
+                                  <input
+                                    type="text"
+                                    placeholder="Deixe um comentário opcional sobre o serviço..."
+                                    value={ratingDraft.comment || ''}
+                                    onChange={e => setOsRatingDrafts(prev => ({ ...prev, [os.id]: { ...ratingDraft, comment: e.target.value } }))}
+                                    style={{ flex: '1 1 180px', padding: '0.48rem 0.65rem', borderRadius: '8px', border: '1px solid #cbd5e1', fontSize: '0.8rem', background: '#ffffff' }}
+                                  />
+                                  <button
+                                    type="button"
+                                    disabled={ratingDraft.saving || !ratingDraft.stars}
+                                    onClick={() => handleSubmitServiceRating(os.id)}
+                                    style={{ padding: '0.48rem 0.9rem', borderRadius: '8px', border: 'none', background: ratingDraft.stars ? '#f97316' : '#cbd5e1', color: '#ffffff', fontSize: '0.78rem', fontWeight: 700, cursor: ratingDraft.stars ? 'pointer' : 'not-allowed' }}
+                                  >
+                                    {ratingDraft.saving ? 'Enviando...' : 'Enviar Avaliação'}
+                                  </button>
+                                </div>
+                              </div>
+                            )
+                          )}
 
                           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', paddingTop: '0.5rem', borderTop: '1px solid #f1f5f9', fontSize: '0.82rem' }}>
                             <span style={{ color: '#475569' }}>
@@ -6548,16 +6724,34 @@ function App() {
                   </div>
                 )
               ) : (
-                <form onSubmit={handleClientOpenServiceOrder} style={{ display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
-                  <div style={{ fontSize: '0.82rem', color: '#1e40af', background: '#eff6ff', border: '1px solid #bfdbfe', borderRadius: '10px', padding: '0.7rem 0.9rem', lineHeight: 1.45 }}>
-                    Abra sua Ordem de Serviço direto por aqui! Nossa equipe recebe seu agendamento na hora e o pagamento é feito presencialmente no atendimento.
+                <form onSubmit={handleClientOpenServiceOrder} style={{ display: 'flex', flexDirection: 'column', gap: '0.9rem' }}>
+                  <div style={{ fontSize: '0.82rem', color: '#9a3412', background: '#fff7ed', border: '1px solid #fed7aa', borderRadius: '10px', padding: '0.7rem 0.9rem', lineHeight: 1.45 }}>
+                    Escolha o tipo de serviço, a unidade e um horário livre. Ao confirmar, sua <strong>senha de atendimento</strong> é gerada na hora e o pagamento é feito presencialmente.
                   </div>
 
-                  {catalog.some(it => it.includesService) && (
-                    <div className="form-group" style={{ marginBottom: 0 }}>
-                      <label style={{ fontSize: '0.8rem', fontWeight: 700 }}>Escolher serviço do catálogo da loja (opcional)</label>
+                  {/* 1. Qual serviço você precisa? (Tipos cadastrados pela empresa ou catálogo) */}
+                  <div className="form-group" style={{ marginBottom: 0 }}>
+                    <label style={{ fontSize: '0.8rem', fontWeight: 700 }}>Qual serviço você precisa? *</label>
+                    {storeServiceTypes.length > 0 ? (
                       <select
-                        value={clientOsForm.selectedProductId}
+                        required
+                        value={clientOsForm.serviceName}
+                        onChange={e => setClientOsForm(prev => ({ ...prev, serviceName: e.target.value, selectedProductId: '' }))}
+                        style={{ width: '100%', padding: '0.62rem 0.75rem', borderRadius: '9px', border: '1px solid #cbd5e1', background: '#ffffff', fontSize: '0.86rem' }}
+                      >
+                        <option value="">Selecione o tipo de serviço...</option>
+                        {storeServiceTypes.map((st, idx) => (
+                          <option key={st.id || idx} value={st.name}>
+                            {st.name}
+                            {Number(st.price || 0) > 0 ? ` — R$ ${Number(st.price).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}` : ''}
+                            {st.duration ? ` (${st.duration})` : ''}
+                          </option>
+                        ))}
+                      </select>
+                    ) : catalog.some(it => it.includesService) ? (
+                      <select
+                        required
+                        value={clientOsForm.selectedProductId || clientOsForm.serviceName}
                         onChange={e => {
                           const pid = e.target.value;
                           const prod = catalog.find(it => it.id === pid);
@@ -6565,76 +6759,119 @@ function App() {
                             setClientOsForm(prev => ({
                               ...prev,
                               selectedProductId: pid,
-                              serviceName: prod.serviceName || prod.name || prev.serviceName,
-                              serviceDetails: prod.serviceDescription || prev.serviceDetails,
+                              serviceName: prod.serviceName || prod.name,
                             }));
                           } else {
-                            setClientOsForm(prev => ({ ...prev, selectedProductId: '' }));
+                            setClientOsForm(prev => ({ ...prev, selectedProductId: '', serviceName: pid }));
                           }
                         }}
-                        style={{ width: '100%', padding: '0.6rem 0.75rem', borderRadius: '9px', border: '1px solid #cbd5e1', background: '#f8fafc', fontSize: '0.86rem' }}
+                        style={{ width: '100%', padding: '0.62rem 0.75rem', borderRadius: '9px', border: '1px solid #cbd5e1', background: '#ffffff', fontSize: '0.86rem' }}
                       >
-                        <option value="">Outro serviço (descreva abaixo)</option>
+                        <option value="">Selecione o serviço desejado...</option>
                         {catalog.filter(it => it.includesService).map(it => (
                           <option key={it.id} value={it.id}>
                             {it.serviceName || it.name} — {it.name} (R$ {(Number(it.price || 0) + Number(it.servicePrice || 0)).toLocaleString('pt-BR', { minimumFractionDigits: 2 })})
                           </option>
                         ))}
                       </select>
-                    </div>
-                  )}
-
-                  <div className="form-group" style={{ marginBottom: 0 }}>
-                    <label style={{ fontSize: '0.8rem', fontWeight: 700 }}>Qual serviço você precisa? *</label>
-                    <input
-                      type="text"
-                      required
-                      placeholder="Ex: Instalação, Manutenção, Montagem, Revisão..."
-                      value={clientOsForm.serviceName}
-                      onChange={e => setClientOsForm(prev => ({ ...prev, serviceName: e.target.value }))}
-                      style={{ width: '100%', padding: '0.6rem 0.8rem', borderRadius: '9px', border: '1px solid #cbd5e1', boxSizing: 'border-box' }}
-                    />
-                  </div>
-
-                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.7rem' }}>
-                    <div className="form-group" style={{ marginBottom: 0 }}>
-                      <label style={{ fontSize: '0.8rem', fontWeight: 700 }}>Data preferencial *</label>
+                    ) : (
                       <input
-                        type="date"
+                        type="text"
                         required
-                        min={new Date().toISOString().slice(0, 10)}
-                        value={clientOsForm.scheduledDate}
-                        onChange={e => setClientOsForm(prev => ({ ...prev, scheduledDate: e.target.value }))}
-                        style={{ width: '100%', padding: '0.6rem 0.75rem', borderRadius: '9px', border: '1px solid #cbd5e1', boxSizing: 'border-box' }}
+                        placeholder="Ex: Instalação, Manutenção, Revisão..."
+                        value={clientOsForm.serviceName}
+                        onChange={e => setClientOsForm(prev => ({ ...prev, serviceName: e.target.value }))}
+                        style={{ width: '100%', padding: '0.6rem 0.8rem', borderRadius: '9px', border: '1px solid #cbd5e1', boxSizing: 'border-box' }}
                       />
-                    </div>
-                    <div className="form-group" style={{ marginBottom: 0 }}>
-                      <label style={{ fontSize: '0.8rem', fontWeight: 700 }}>Horário preferencial</label>
-                      <input
-                        type="time"
-                        value={clientOsForm.scheduledTime}
-                        onChange={e => setClientOsForm(prev => ({ ...prev, scheduledTime: e.target.value }))}
-                        style={{ width: '100%', padding: '0.6rem 0.75rem', borderRadius: '9px', border: '1px solid #cbd5e1', boxSizing: 'border-box' }}
-                      />
-                    </div>
+                    )}
                   </div>
 
+                  {/* 2. Unidade de Atendimento */}
                   <div className="form-group" style={{ marginBottom: 0 }}>
-                    <label style={{ fontSize: '0.8rem', fontWeight: 700 }}>Endereço / Local do atendimento</label>
+                    <label style={{ fontSize: '0.8rem', fontWeight: 700 }}>
+                      Unidade de atendimento {storeUnits.length > 0 ? '*' : ''}
+                    </label>
+                    {storeUnits.length > 0 ? (
+                      <select
+                        required
+                        value={clientOsForm.unitName}
+                        onChange={e => setClientOsForm(prev => ({ ...prev, unitName: e.target.value, scheduledTime: '' }))}
+                        style={{ width: '100%', padding: '0.62rem 0.75rem', borderRadius: '9px', border: '1px solid #cbd5e1', background: '#ffffff', fontSize: '0.86rem' }}
+                      >
+                        <option value="">Selecione a unidade da empresa...</option>
+                        {storeUnits.map((u, idx) => (
+                          <option key={u.id || idx} value={u.name}>
+                            {u.name}{u.address ? ` — ${u.address}` : ''}
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <input
+                        type="text"
+                        placeholder="Unidade principal da loja"
+                        value={clientOsForm.unitName}
+                        onChange={e => setClientOsForm(prev => ({ ...prev, unitName: e.target.value }))}
+                        style={{ width: '100%', padding: '0.6rem 0.8rem', borderRadius: '9px', border: '1px solid #cbd5e1', boxSizing: 'border-box' }}
+                      />
+                    )}
+                  </div>
+
+                  {/* 3. Data + Horários Disponíveis (horários ocupados somem automaticamente) */}
+                  <div className="form-group" style={{ marginBottom: 0 }}>
+                    <label style={{ fontSize: '0.8rem', fontWeight: 700 }}>Data do atendimento *</label>
                     <input
-                      type="text"
-                      placeholder={[customerInfo?.address, customerInfo?.city, customerInfo?.state].filter(Boolean).join(', ') || 'Rua, número, bairro, cidade (ou atendimento na loja)'}
-                      value={clientOsForm.address}
-                      onChange={e => setClientOsForm(prev => ({ ...prev, address: e.target.value }))}
-                      style={{ width: '100%', padding: '0.6rem 0.8rem', borderRadius: '9px', border: '1px solid #cbd5e1', boxSizing: 'border-box' }}
+                      type="date"
+                      required
+                      min={new Date().toISOString().slice(0, 10)}
+                      value={clientOsForm.scheduledDate}
+                      onChange={e => setClientOsForm(prev => ({ ...prev, scheduledDate: e.target.value, scheduledTime: '' }))}
+                      style={{ width: '100%', padding: '0.6rem 0.75rem', borderRadius: '9px', border: '1px solid #cbd5e1', boxSizing: 'border-box' }}
                     />
                   </div>
 
                   <div className="form-group" style={{ marginBottom: 0 }}>
-                    <label style={{ fontSize: '0.8rem', fontWeight: 700 }}>Detalhamento / O que está acontecendo</label>
+                    <label style={{ fontSize: '0.8rem', fontWeight: 700, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                      <span>Horário disponível *</span>
+                      {bookedSlotsState.loading && <span style={{ fontSize: '0.72rem', color: '#64748b', fontWeight: 600 }}>Verificando agenda...</span>}
+                    </label>
+                    {availableSlots.length === 0 ? (
+                      <div style={{ padding: '0.75rem', borderRadius: '9px', background: '#fef2f2', border: '1px solid #fecaca', color: '#991b1b', fontSize: '0.8rem', fontWeight: 600 }}>
+                        Todos os horários desta data/unidade já foram ocupados. Selecione outro dia ou outra unidade.
+                      </div>
+                    ) : (
+                      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(84px, 1fr))', gap: '0.45rem', marginTop: '0.25rem' }}>
+                        {availableSlots.map(slot => {
+                          const picked = clientOsForm.scheduledTime === slot;
+                          return (
+                            <button
+                              key={slot}
+                              type="button"
+                              onClick={() => setClientOsForm(prev => ({ ...prev, scheduledTime: slot }))}
+                              style={{
+                                padding: '0.52rem 0.4rem',
+                                borderRadius: '9px',
+                                border: picked ? '2px solid #f97316' : '1px solid #cbd5e1',
+                                background: picked ? '#fff7ed' : '#ffffff',
+                                color: picked ? '#c2410c' : '#334155',
+                                fontWeight: picked ? 800 : 600,
+                                fontSize: '0.84rem',
+                                cursor: 'pointer',
+                              }}
+                            >
+                              {slot}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* 4. Observação (opcional) */}
+                  <div className="form-group" style={{ marginBottom: 0 }}>
+                    <label style={{ fontSize: '0.8rem', fontWeight: 700 }}>Observação (opcional)</label>
                     <textarea
                       rows={3}
-                      placeholder="Conte os detalhes do serviço, modelo do equipamento ou observações importantes..."
+                      placeholder="Se quiser, informe algum detalhe ou observação sobre o que precisa ser feito..."
                       value={clientOsForm.serviceDetails}
                       onChange={e => setClientOsForm(prev => ({ ...prev, serviceDetails: e.target.value }))}
                       style={{ width: '100%', padding: '0.6rem 0.8rem', borderRadius: '9px', border: '1px solid #cbd5e1', fontFamily: 'inherit', resize: 'vertical', boxSizing: 'border-box' }}
@@ -6643,8 +6880,8 @@ function App() {
 
                   <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.65rem', marginTop: '0.35rem' }}>
                     <button type="button" className="btn-secondary" onClick={() => setServicesModalTab('lista')}>Voltar</button>
-                    <button type="submit" className="btn-primary" disabled={isSubmittingClientOs}>
-                      {isSubmittingClientOs ? 'Abrindo OS...' : 'Confirmar Agendamento & Abrir OS'}
+                    <button type="submit" className="btn-primary" disabled={isSubmittingClientOs || availableSlots.length === 0}>
+                      {isSubmittingClientOs ? 'Gerando senha...' : 'Confirmar Agendamento & Gerar Senha'}
                     </button>
                   </div>
                 </form>
@@ -6652,7 +6889,8 @@ function App() {
             </div>
           </div>
         </div>
-      )}
+        );
+      })()}
 
       {/* ===== Modal: Suporte ===== */}
       {showSupportModal && (
@@ -6667,15 +6905,15 @@ function App() {
               Tem alguma dúvida ou problema? Envie uma mensagem diretamente para nossa equipe que responderemos em breve!
             </p>
 
-            {/* Atalho direto para o Portal de Serviços & Ordens de Serviço */}
-            <div style={{ background: '#eff6ff', border: '1px solid #93c5fd', borderRadius: '12px', padding: '0.85rem 1rem', marginBottom: '1.15rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.6rem' }}>
-              <div style={{ fontSize: '0.82rem', color: '#1e3a8a', lineHeight: 1.4, flex: '1 1 200px' }}>
-                <strong>Serviços &amp; Agendamentos (OS):</strong> acompanhe seus serviços abertos ou solicite um novo agendamento.
+            {/* Atalho direto para Meus Serviços */}
+            <div style={{ background: '#fff7ed', border: '1px solid #fed7aa', borderRadius: '12px', padding: '0.85rem 1rem', marginBottom: '1.15rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.6rem' }}>
+              <div style={{ fontSize: '0.82rem', color: '#9a3412', lineHeight: 1.4, flex: '1 1 200px' }}>
+                <strong>Meus Serviços &amp; Agendamentos:</strong> acompanhe seus atendimentos, veja o que foi feito ou agende um horário.
               </div>
               <button
                 type="button"
                 onClick={() => { setShowSupportModal(false); setServicesModalTab('lista'); setShowMyServicesModal(true); }}
-                style={{ background: '#2563eb', color: '#ffffff', border: 'none', borderRadius: '9px', padding: '0.5rem 0.85rem', fontSize: '0.78rem', fontWeight: 700, cursor: 'pointer', flexShrink: 0 }}
+                style={{ background: '#f97316', color: '#ffffff', border: 'none', borderRadius: '9px', padding: '0.5rem 0.85rem', fontSize: '0.78rem', fontWeight: 700, cursor: 'pointer', flexShrink: 0 }}
               >
                 Abrir Meus Serviços
               </button>

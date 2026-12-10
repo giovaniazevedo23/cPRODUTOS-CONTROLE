@@ -1269,6 +1269,48 @@ app.get('/api/store/daily-order-quota', async (req, res) => {
   }
 });
 
+// =========================================================================
+// HORÁRIOS JÁ OCUPADOS POR LOJA + DATA + UNIDADE (SEM VAZAR DADOS DE CLIENTES)
+// Retorna apenas a lista de horários indisponíveis + próxima senha sequencial do dia
+// =========================================================================
+app.get('/api/store/booked-slots', async (req, res) => {
+  try {
+    const rawCnpj = String(req.query?.companyCnpj || '').trim();
+    const dateStr = String(req.query?.date || '').trim();
+    const unitStr = String(req.query?.unit || '').trim().toLowerCase();
+    const cnpjDigits = rawCnpj.replace(/\D/g, '');
+    if (!cnpjDigits || !dateStr || !firebaseAdminDb) {
+      return res.json({ ok: true, bookedSlots: [], nextTicketNumber: 1 });
+    }
+
+    const snap = await firebaseAdminDb.collection('service_orders').get();
+    const booked = new Set();
+    let dayCount = 0;
+    snap.docs.forEach((d) => {
+      const data = d.data() || {};
+      const oDigits = String(data.companyCnpj || '').replace(/\D/g, '');
+      if (oDigits !== cnpjDigits) return;
+      if (data.status === 'Cancelada') return;
+      if (String(data.scheduledDate || '').trim() !== dateStr) return;
+      dayCount += 1;
+      const docUnit = String(data.unitName || '').trim().toLowerCase();
+      if (!unitStr || !docUnit || docUnit === unitStr) {
+        const tm = String(data.scheduledTime || '').trim();
+        if (tm) booked.add(tm);
+      }
+    });
+
+    return res.json({
+      ok: true,
+      bookedSlots: Array.from(booked),
+      nextTicketNumber: dayCount + 1,
+    });
+  } catch (err) {
+    console.warn('Aviso /api/store/booked-slots:', err?.message || err);
+    return res.json({ ok: true, bookedSlots: [], nextTicketNumber: 1 });
+  }
+});
+
 // Webhook do Mercado Pago com validação de assinatura x-signature
 app.post('/api/mp-webhook', (req, res) => {
   try {
