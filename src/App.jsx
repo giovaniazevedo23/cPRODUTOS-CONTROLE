@@ -160,6 +160,14 @@ const sanitizeItemForCloud = (item) => {
     freeShipping: item.freeShipping !== undefined ? !!item.freeShipping : undefined,
     deliveryDays: item.deliveryDays !== undefined ? Number(item.deliveryDays) : undefined,
     sold: item.sold !== undefined ? Number(item.sold) : undefined,
+    description: item.description || undefined,
+    specifications: Array.isArray(item.specifications) && item.specifications.length > 0 ? item.specifications.slice(0, 30) : undefined,
+    includesService: item.includesService !== undefined ? !!item.includesService : undefined,
+    serviceName: item.serviceName || undefined,
+    serviceDescription: item.serviceDescription || undefined,
+    serviceDuration: item.serviceDuration || undefined,
+    servicePrice: item.servicePrice !== undefined ? Number(item.servicePrice) : undefined,
+    servicePaymentOnSpot: item.servicePaymentOnSpot !== undefined ? !!item.servicePaymentOnSpot : undefined,
   });
 };
 
@@ -383,6 +391,13 @@ function App() {
   const [cart, setCart] = useState(() => JSON.parse(localStorage.getItem('vitrine_cart')) || []);
   const [isCartOpen, setIsCartOpen] = useState(false);
   const [checkoutMethod, setCheckoutMethod] = useState('PIX');
+  const [serviceScheduleDate, setServiceScheduleDate] = useState(() => {
+    const tomorrow = new Date(Date.now() + 24 * 60 * 60 * 1000);
+    return tomorrow.toISOString().slice(0, 10);
+  });
+  const [serviceScheduleTime, setServiceScheduleTime] = useState('09:00');
+  const [serviceScheduleNotes, setServiceScheduleNotes] = useState('');
+  const [isSchedulingService, setIsSchedulingService] = useState(false);
   
   const [couponInput, setCouponInput] = useState('');
   const [appliedCoupon, setAppliedCoupon] = useState(null);
@@ -1877,6 +1892,25 @@ function App() {
   };
 
   const proceedPaymentAfterGate = (mode, customerOverride = null, rawCpfOverride = '') => {
+    if (mode === 'SCHEDULE') {
+      (async () => {
+        setIsSchedulingService(true);
+        try {
+          await finalizeCheckout({
+            customer: customerOverride || customerInfo,
+            paymentMethod: 'Pagamento na Hora (Agendamento)',
+            provider: 'Agendamento',
+            isServiceSchedule: true,
+            scheduledDate: serviceScheduleDate,
+            scheduledTime: serviceScheduleTime,
+            serviceNotes: serviceScheduleNotes,
+          });
+        } finally {
+          setIsSchedulingService(false);
+        }
+      })();
+      return;
+    }
     if (mode === 'CARD') {
       setShowMpCardForm(true);
     } else {
@@ -2130,19 +2164,35 @@ function App() {
     const activeMethod = override?.paymentMethod || checkoutMethod || 'InfinitePay';
     if (!activeCart || activeCart.length === 0 || !activeCust) return false;
 
-    const subtotal = activeCart.reduce((a, c) => a + (c.price * c.cartQuantity), 0);
-    const maxPriceItem = activeCart.reduce((max, c) => c.price > max ? c.price : max, 0);
+    const subtotal = activeCart.reduce((a, c) => a + (Number(c.price || 0) * (c.cartQuantity || 1)), 0);
+    const serviceExtrasTotal = activeCart.reduce((a, c) => a + (c.includesService ? Number(c.servicePrice || 0) * (c.cartQuantity || 1) : 0), 0);
+    const maxPriceItem = activeCart.reduce((max, c) => Number(c.price || 0) > max ? Number(c.price || 0) : max, 0);
     const couponDiscountAmt = activeCoup ? (maxPriceItem * activeCoup.discount / 100) : 0;
-    const total = Math.max(0.01, subtotal - couponDiscountAmt);
+    const total = Math.max(0.01, subtotal + serviceExtrasTotal - couponDiscountAmt);
+    const serviceCartItems = activeCart.filter(c => c.includesService);
+    const hasServiceOrder = serviceCartItems.length > 0 || !!override?.isServiceSchedule;
+    const dealId = Date.now().toString();
+    const osNumber = hasServiceOrder ? `OS-${dealId.slice(-6)}` : '';
+    const finalSchedDate = override?.scheduledDate || serviceScheduleDate || '';
+    const finalSchedTime = override?.scheduledTime || serviceScheduleTime || '';
+    const finalSchedNotes = (override?.serviceNotes !== undefined ? override.serviceNotes : serviceScheduleNotes || '').trim();
 
     const deal = stripUndefined({
-      id: Date.now().toString(),
+      id: dealId,
       client: activeCust.name || 'Cliente',
       phone: activeCust.phone || '',
       salesperson: activeCart[0].salesperson || 'Vitrine Web',
-      title: `Pedido pelo Site (${activeMethod})`,
+      title: hasServiceOrder ? `Agendamento / OS ${osNumber} (${activeMethod})` : `Pedido pelo Site (${activeMethod})`,
       value: total,
-      products: activeCart.map(c => ({ sku: c.sku, name: c.name, quantity: c.cartQuantity, price: c.price })),
+      products: activeCart.map(c => ({
+        sku: c.sku,
+        name: c.name,
+        quantity: c.cartQuantity,
+        price: c.price,
+        includesService: !!c.includesService,
+        serviceName: c.serviceName || '',
+        servicePrice: Number(c.servicePrice || 0),
+      })),
       status: 'Ganho',
       date: new Date().toISOString(),
       companyCnpj: activeCust.cnpj || '',
@@ -2154,28 +2204,79 @@ function App() {
       source: 'vitrine',
       viewedByAdmin: false,
       messages: [],
-      shippingStatus: 'Recebido',
+      shippingStatus: hasServiceOrder ? 'Agendado (OS Aberta)' : 'Recebido',
       paymentMethod: activeMethod,
-      paymentProvider: override?.provider || 'InfinitePay',
+      paymentProvider: override?.provider || 'MercadoPago',
       orderNsu: override?.orderNsu || '',
       transactionNsu: override?.transactionNsu || '',
       receiptUrl: override?.receiptUrl || '',
+      hasServiceOrder,
+      osNumber: osNumber || undefined,
+      scheduledDate: hasServiceOrder ? finalSchedDate : undefined,
+      scheduledTime: hasServiceOrder ? finalSchedTime : undefined,
     });
 
     try {
       await setDoc(doc(db, 'deals', deal.id), deal);
+
+      // Se o pedido inclui serviço, abre automaticamente a Ordem de Serviço na coleção service_orders
+      if (hasServiceOrder) {
+        try {
+          const serviceNamesList = serviceCartItems.map(c => c.serviceName || `Serviço (${c.name})`).filter(Boolean);
+          const productNamesList = activeCart.map(c => `${c.cartQuantity || 1}x ${c.name}`).filter(Boolean);
+          const detailsCombined = [
+            ...serviceCartItems.map(c => c.serviceDescription).filter(Boolean),
+            finalSchedNotes ? `Observação do cliente: ${finalSchedNotes}` : ''
+          ].filter(Boolean).join(' | ');
+          const osDoc = stripUndefined({
+            id: `OS-${deal.id}`,
+            osNumber,
+            dealId: deal.id,
+            companyCnpj: activeCust.cnpj || '',
+            origin: 'Loja Online',
+            status: 'Agendada',
+            paymentMethod: activeMethod,
+            paymentStatus: override?.isServiceSchedule ? 'A Receber na Hora' : 'Pago Online',
+            customerUid: activeCust.uid || auth.currentUser?.uid || '',
+            customerName: activeCust.name || 'Cliente',
+            customerPhone: activeCust.phone || '',
+            customerEmail: activeCust.email || '',
+            customerCpf: activeCust.cpfMasked || maskCpfLocal(activeCust.cpf) || '',
+            customerAddress: deal.address || '',
+            productName: productNamesList.join(', '),
+            serviceName: serviceNamesList.join(' + ') || 'Serviço Agendado',
+            serviceDetails: detailsCombined,
+            scheduledDate: finalSchedDate,
+            scheduledTime: finalSchedTime,
+            totalValue: total,
+            salesperson: activeCart[0]?.salesperson || 'Vitrine Web',
+            technician: activeCart[0]?.salesperson || '',
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+          });
+          await setDoc(doc(db, 'service_orders', osDoc.id), osDoc);
+        } catch (osErr) {
+          console.warn('Aviso ao gravar Ordem de Serviço automática:', osErr?.message || osErr);
+        }
+      }
 
       // Notifica os vendedores/gestores no GESTE Gestão (inclusive em segundo plano no APK Android)
       try {
         const itemsSummary = activeCart.length === 1
           ? `${activeCart[0].cartQuantity}x ${activeCart[0].name}`
           : `${activeCart.reduce((acc, c) => acc + (c.cartQuantity || 1), 0)} itens (${activeCart[0]?.name || 'Produtos'}...)`;
+        const schedInfo = hasServiceOrder && finalSchedDate
+          ? ` · Agendado: ${finalSchedDate.split('-').reverse().join('/')}${finalSchedTime ? ` às ${finalSchedTime}` : ''}`
+          : '';
         await addDoc(collection(db, 'admin_notifications'), {
           type: 'sale',
-          title: `Nova venda #${deal.id.slice(-6)} · R$ ${total.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`,
-          body: `${activeCust.name || 'Cliente'} comprou ${itemsSummary} (${activeMethod}).`,
+          title: hasServiceOrder
+            ? `Nova OS ${osNumber} · R$ ${total.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+            : `Nova venda #${deal.id.slice(-6)} · R$ ${total.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`,
+          body: `${activeCust.name || 'Cliente'} ${hasServiceOrder ? 'agendou' : 'comprou'} ${itemsSummary} (${activeMethod})${schedInfo}.`,
           companyCnpj: activeCust.cnpj || '',
           dealId: deal.id,
+          osNumber: osNumber || '',
           createdAt: new Date().toISOString(),
           createdAtMs: Date.now()
         });
@@ -2261,9 +2362,10 @@ function App() {
                 <div style="margin-top: 20px; text-align: right; font-size: 18px;">
                   <strong>Total: <span style="color: #f97316;">R$ ${total.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 }).replace('.', ',')}</span></strong>
                 </div>
+                ${hasServiceOrder ? `<div style="margin-top: 16px; padding: 12px 14px; background: #eff6ff; border: 1px solid #93c5fd; border-radius: 8px; color: #1e3a8a; font-size: 13px;"><strong>Ordem de Serviço Aberta: ${osNumber}</strong><br/>Agendamento: ${finalSchedDate ? finalSchedDate.split('-').reverse().join('/') : 'A combinar'}${finalSchedTime ? ` às ${finalSchedTime}` : ''}<br/>Pagamento: ${override?.isServiceSchedule ? 'Na hora do atendimento (sem cobrança online antecipada)' : activeMethod}</div>` : ''}
                 ${override?.receiptUrl ? `<div style="margin-top: 16px; text-align: center;"><a href="${override.receiptUrl}" style="display:inline-block;padding:10px 18px;background:#f97316;color:#fff;text-decoration:none;border-radius:8px;font-weight:700;">Ver Comprovante de Pagamento</a></div>` : ''}
                 <div style="margin-top: 30px; font-size: 12px; color: #6b7280; text-align: center;">
-                  <p>ID do Pedido: ${deal.id}</p>
+                  <p>ID do Pedido: ${deal.id}${hasServiceOrder ? ` · OS: ${osNumber}` : ''}</p>
                   <p>Data: ${new Date().toLocaleDateString('pt-BR')} às ${new Date().toLocaleTimeString('pt-BR')}</p>
                   <hr style="border: none; border-top: 1px solid #e5e7eb; margin: 15px 0;" />
                   <p>Todos os direitos reservados - GESTE &copy; ${new Date().getFullYear()}</p>
@@ -2277,7 +2379,7 @@ function App() {
             'template_tht2nks',
             {
               to_email: activeCust.email,
-              subject: `Seu Recibo GESTE - Pedido #${deal.id.slice(-6)}`,
+              subject: hasServiceOrder ? `Ordem de Serviço ${osNumber} Agendada - GESTE` : `Seu Recibo GESTE - Pedido #${deal.id.slice(-6)}`,
               html_message: receiptHtml
             },
             {
@@ -2293,7 +2395,11 @@ function App() {
       setIsCartOpen(false);
       setAppliedCoupon(null);
       setCouponInput('');
+      setServiceScheduleNotes('');
       setReviewData({ salesperson: activeCart[0].salesperson || 'Vitrine Web', stars: 5, comment: '' });
+      if (hasServiceOrder && override?.isServiceSchedule) {
+        alert(`Agendamento confirmado!\n\nOrdem de Serviço: ${osNumber}\nData: ${finalSchedDate ? finalSchedDate.split('-').reverse().join('/') : 'A combinar'}${finalSchedTime ? ` às ${finalSchedTime}` : ''}\n\nO pagamento será feito na hora do atendimento.`);
+      }
       setShowSuccessModal(true);
       return true;
     } catch (e) {
@@ -4012,6 +4118,11 @@ function App() {
                       🔥 Últimas Unidades
                     </div>
                   )}
+                  {item.includesService && (
+                    <div style={{ display: 'inline-block', marginTop: '0.45rem', marginLeft: item.quantity <= 15 && item.quantity > 0 ? '0.35rem' : 0, background: '#eff6ff', color: '#1d4ed8', border: '1px solid #bfdbfe', padding: '0.2rem 0.55rem', borderRadius: '999px', fontSize: '0.72rem', fontWeight: 700 }}>
+                      Serviço Incluso · Agendamento
+                    </div>
+                  )}
                   
                   {/* Reviews Summary Snippet */}
                   {(() => {
@@ -4133,10 +4244,13 @@ function App() {
       {/* Carrinho em Tela Cheia Opaca no App/Celular e Modal Limpo no Desktop */}
       {isCartOpen && (() => {
         const cartTotalUnits = cart.reduce((a, c) => a + c.cartQuantity, 0);
-        const cartSubtotal = cart.reduce((a, c) => a + (c.price * c.cartQuantity), 0);
-        const maxPriceItem = cart.reduce((max, c) => c.price > max ? c.price : max, 0);
+        const cartSubtotal = cart.reduce((a, c) => a + (Number(c.price || 0) * c.cartQuantity), 0);
+        const cartServiceExtras = cart.reduce((a, c) => a + (c.includesService ? Number(c.servicePrice || 0) * c.cartQuantity : 0), 0);
+        const maxPriceItem = cart.reduce((max, c) => Number(c.price || 0) > max ? Number(c.price || 0) : max, 0);
         const couponDiscountAmt = appliedCoupon ? (maxPriceItem * appliedCoupon.discount / 100) : 0;
-        const cartFinalTotal = Math.max(0, cartSubtotal - couponDiscountAmt);
+        const cartFinalTotal = Math.max(0, cartSubtotal + cartServiceExtras - couponDiscountAmt);
+        const hasServiceInCart = cart.some(c => c.includesService);
+        const requiresOnSpotSchedule = cart.some(c => c.includesService && c.servicePaymentOnSpot !== false);
         const availableCoupons = coupons.filter(c =>
           new Date(c.expireDate) >= new Date() &&
           (!c.usageLimit || (c.usedCount || 0) < c.usageLimit) &&
@@ -4363,6 +4477,48 @@ function App() {
                       )}
                     </div>
 
+                    {/* Agendamento de Serviço (quando há produto acompanhado de serviço no carrinho) */}
+                    {hasServiceInCart && (
+                      <div className="loja-cart-section-card" style={{ background: '#eff6ff', border: '1px solid #93c5fd' }}>
+                        <div style={{ fontWeight: 800, fontSize: '0.88rem', color: '#1e3a8a', marginBottom: '0.35rem' }}>
+                          Agendamento de Serviço &amp; Ordem de Serviço
+                        </div>
+                        <div style={{ fontSize: '0.75rem', color: '#1e40af', marginBottom: '0.65rem', lineHeight: 1.4 }}>
+                          {requiresOnSpotSchedule
+                            ? 'Este pedido acompanha serviço técnico. Escolha data e horário abaixo: o pagamento será feito na hora do atendimento e sua Ordem de Serviço será aberta automaticamente.'
+                            : 'Informe a data e horário desejados para agendar o serviço incluído no seu pedido.'}
+                        </div>
+                        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.55rem', marginBottom: '0.55rem' }}>
+                          <div>
+                            <label style={{ display: 'block', fontSize: '0.72rem', fontWeight: 700, color: '#1e3a8a', marginBottom: '0.2rem' }}>Data preferencial</label>
+                            <input
+                              type="date"
+                              value={serviceScheduleDate}
+                              min={new Date().toISOString().slice(0, 10)}
+                              onChange={e => setServiceScheduleDate(e.target.value)}
+                              style={{ width: '100%', padding: '0.5rem 0.6rem', borderRadius: '8px', border: '1px solid #93c5fd', background: '#ffffff', fontSize: '0.82rem', boxSizing: 'border-box' }}
+                            />
+                          </div>
+                          <div>
+                            <label style={{ display: 'block', fontSize: '0.72rem', fontWeight: 700, color: '#1e3a8a', marginBottom: '0.2rem' }}>Horário</label>
+                            <input
+                              type="time"
+                              value={serviceScheduleTime}
+                              onChange={e => setServiceScheduleTime(e.target.value)}
+                              style={{ width: '100%', padding: '0.5rem 0.6rem', borderRadius: '8px', border: '1px solid #93c5fd', background: '#ffffff', fontSize: '0.82rem', boxSizing: 'border-box' }}
+                            />
+                          </div>
+                        </div>
+                        <input
+                          type="text"
+                          placeholder="Observação ou ponto de referência (opcional)"
+                          value={serviceScheduleNotes}
+                          onChange={e => setServiceScheduleNotes(e.target.value)}
+                          style={{ width: '100%', padding: '0.5rem 0.65rem', borderRadius: '8px', border: '1px solid #93c5fd', background: '#ffffff', fontSize: '0.8rem', boxSizing: 'border-box' }}
+                        />
+                      </div>
+                    )}
+
                     {/* Forma de Pagamento */}
                     <div className="loja-cart-section-card">
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '0.65rem', gap: '0.5rem' }}>
@@ -4370,48 +4526,59 @@ function App() {
                           <CreditCard size={16} color="#FF921C" /> Forma de Pagamento
                         </div>
                         <span style={{ fontSize: '0.68rem', fontWeight: 700, background: '#ecfdf5', color: '#047857', padding: '0.18rem 0.5rem', borderRadius: '999px' }}>
-                          Ambiente Protegido
+                          {requiresOnSpotSchedule ? 'Pagamento na Hora' : 'Ambiente Protegido'}
                         </span>
                       </div>
-                      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.6rem' }}>
-                        <button
-                          type="button"
-                          onClick={() => setCheckoutMethod('PIX')}
-                          style={{
-                            padding: '0.8rem 0.7rem',
-                            borderRadius: '12px',
-                            border: checkoutMethod === 'PIX' ? '2px solid #FF921C' : '1px solid #e2e8f0',
-                            background: checkoutMethod === 'PIX' ? '#fff7ed' : '#ffffff',
-                            color: '#0f172a',
-                            textAlign: 'left',
-                            cursor: 'pointer'
-                          }}
-                        >
-                          <div style={{ fontWeight: 800, fontSize: '0.88rem', color: checkoutMethod === 'PIX' ? '#c2410c' : '#0f172a' }}>PIX</div>
-                          <div style={{ fontSize: '0.72rem', color: '#64748b', marginTop: '2px' }}>Aprovação na hora</div>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setCheckoutMethod('Cartão de Crédito')}
-                          style={{
-                            padding: '0.8rem 0.7rem',
-                            borderRadius: '12px',
-                            border: checkoutMethod === 'Cartão de Crédito' ? '2px solid #FF921C' : '1px solid #e2e8f0',
-                            background: checkoutMethod === 'Cartão de Crédito' ? '#fff7ed' : '#ffffff',
-                            color: '#0f172a',
-                            textAlign: 'left',
-                            cursor: 'pointer'
-                          }}
-                        >
-                          <div style={{ fontWeight: 800, fontSize: '0.88rem', color: checkoutMethod === 'Cartão de Crédito' ? '#c2410c' : '#0f172a' }}>Cartão</div>
-                          <div style={{ fontSize: '0.72rem', color: '#64748b', marginTop: '2px' }}>Crédito em até 12x</div>
-                        </button>
-                      </div>
-                    <div style={{ fontSize: '0.74rem', color: '#64748b', marginTop: '0.6rem', lineHeight: 1.4 }}>
-                      {checkoutMethod === 'PIX'
-                        ? 'O QR Code e o código Copia e Cola aparecem na hora aqui na tela, com aprovação automática.'
-                        : 'Pagamento seguro em até 12x direto na tela, com dados protegidos por criptografia.'}
-                    </div>
+                      {requiresOnSpotSchedule ? (
+                        <div style={{ padding: '0.85rem 0.9rem', borderRadius: '12px', border: '2px solid #2563eb', background: '#eff6ff', color: '#1e3a8a' }}>
+                          <div style={{ fontWeight: 800, fontSize: '0.88rem' }}>Pagamento na Hora do Atendimento</div>
+                          <div style={{ fontSize: '0.75rem', color: '#1e40af', marginTop: '0.2rem', lineHeight: 1.4 }}>
+                            Sem cobrança online antecipada. Ao confirmar, sua <strong>Ordem de Serviço</strong> é aberta imediatamente para a data agendada e o pagamento é feito diretamente na execução do serviço.
+                          </div>
+                        </div>
+                      ) : (
+                        <>
+                          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.6rem' }}>
+                            <button
+                              type="button"
+                              onClick={() => setCheckoutMethod('PIX')}
+                              style={{
+                                padding: '0.8rem 0.7rem',
+                                borderRadius: '12px',
+                                border: checkoutMethod === 'PIX' ? '2px solid #FF921C' : '1px solid #e2e8f0',
+                                background: checkoutMethod === 'PIX' ? '#fff7ed' : '#ffffff',
+                                color: '#0f172a',
+                                textAlign: 'left',
+                                cursor: 'pointer'
+                              }}
+                            >
+                              <div style={{ fontWeight: 800, fontSize: '0.88rem', color: checkoutMethod === 'PIX' ? '#c2410c' : '#0f172a' }}>PIX</div>
+                              <div style={{ fontSize: '0.72rem', color: '#64748b', marginTop: '2px' }}>Aprovação na hora</div>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setCheckoutMethod('Cartão de Crédito')}
+                              style={{
+                                padding: '0.8rem 0.7rem',
+                                borderRadius: '12px',
+                                border: checkoutMethod === 'Cartão de Crédito' ? '2px solid #FF921C' : '1px solid #e2e8f0',
+                                background: checkoutMethod === 'Cartão de Crédito' ? '#fff7ed' : '#ffffff',
+                                color: '#0f172a',
+                                textAlign: 'left',
+                                cursor: 'pointer'
+                              }}
+                            >
+                              <div style={{ fontWeight: 800, fontSize: '0.88rem', color: checkoutMethod === 'Cartão de Crédito' ? '#c2410c' : '#0f172a' }}>Cartão</div>
+                              <div style={{ fontSize: '0.72rem', color: '#64748b', marginTop: '2px' }}>Crédito em até 12x</div>
+                            </button>
+                          </div>
+                          <div style={{ fontSize: '0.74rem', color: '#64748b', marginTop: '0.6rem', lineHeight: 1.4 }}>
+                            {checkoutMethod === 'PIX'
+                              ? 'O QR Code e o código Copia e Cola aparecem na hora aqui na tela, com aprovação automática.'
+                              : 'Pagamento seguro em até 12x direto na tela, com dados protegidos por criptografia.'}
+                          </div>
+                        </>
+                      )}
                     </div>
 
                     {/* Resumo de Valores */}
@@ -4420,6 +4587,12 @@ function App() {
                         <span>Produtos ({cartTotalUnits})</span>
                         <span>R$ {cartSubtotal.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span>
                       </div>
+                      {cartServiceExtras > 0 && (
+                        <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '0.45rem', fontSize: '0.88rem', color: '#1d4ed8', fontWeight: 600 }}>
+                          <span>Serviço técnico agendado</span>
+                          <span>+ R$ {cartServiceExtras.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span>
+                        </div>
+                      )}
                       {appliedCoupon && (
                         <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '0.45rem', fontSize: '0.88rem', color: '#059669', fontWeight: 600 }}>
                           <span>Cupom {appliedCoupon.code} ({appliedCoupon.discount}%)</span>
@@ -4441,7 +4614,9 @@ function App() {
               {cart.length > 0 && (
                 <div className="loja-cart-footer">
                   <div style={{ display: 'flex', flexDirection: 'column' }}>
-                    <span style={{ fontSize: '0.72rem', color: '#64748b', fontWeight: 600 }}>Total ({checkoutMethod})</span>
+                    <span style={{ fontSize: '0.72rem', color: '#64748b', fontWeight: 600 }}>
+                      Total ({requiresOnSpotSchedule ? 'Pagar na Hora' : checkoutMethod})
+                    </span>
                     <span style={{ fontSize: '1.12rem', fontWeight: 800, color: '#0f172a' }}>
                       R$ {cartFinalTotal.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                     </span>
@@ -4449,11 +4624,25 @@ function App() {
                   <button
                     type="button"
                     className="btn-primary"
-                    onClick={() => startProtectedCheckout(checkoutMethod === 'Cartão de Crédito' ? 'CARD' : 'PIX')}
-                    disabled={cart.length === 0 || isPixLoading || isCardLoading}
+                    onClick={() => {
+                      if (requiresOnSpotSchedule) {
+                        if (!serviceScheduleDate) {
+                          alert('Escolha uma data para agendar o serviço antes de confirmar.');
+                          return;
+                        }
+                        startProtectedCheckout('SCHEDULE');
+                      } else {
+                        startProtectedCheckout(checkoutMethod === 'Cartão de Crédito' ? 'CARD' : 'PIX');
+                      }
+                    }}
+                    disabled={cart.length === 0 || isPixLoading || isCardLoading || isSchedulingService}
                     style={{ padding: '0.85rem 1.35rem', borderRadius: '12px', fontSize: '0.94rem', fontWeight: 700, display: 'inline-flex', alignItems: 'center', gap: '0.5rem' }}
                   >
-                    {isPixLoading ? 'Gerando PIX...' : 'Finalizar Pedido'}
+                    {isSchedulingService
+                      ? 'Agendando OS...'
+                      : isPixLoading
+                        ? 'Gerando PIX...'
+                        : (requiresOnSpotSchedule ? 'Confirmar Agendamento' : 'Finalizar Pedido')}
                   </button>
                 </div>
               )}
@@ -5679,7 +5868,75 @@ function App() {
               </div>
             </div>
 
-            <div style={{ borderTop: '1px solid var(--glass-border)', paddingTop: '1.5rem' }}>
+            {/* Serviço Acompanhado & Agendamento */}
+            {viewingProduct.includesService && (
+              <div style={{ marginTop: '1.25rem', background: '#eff6ff', border: '1px solid #93c5fd', borderRadius: '12px', padding: '1rem 1.15rem' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem', marginBottom: '0.4rem' }}>
+                  <h3 style={{ margin: 0, color: '#1e3a8a', fontSize: '1rem' }}>
+                    Serviço Acompanhado: {viewingProduct.serviceName || 'Atendimento Técnico'}
+                  </h3>
+                  <span style={{ fontSize: '0.74rem', fontWeight: 800, background: '#2563eb', color: '#ffffff', padding: '0.2rem 0.65rem', borderRadius: '999px' }}>
+                    {viewingProduct.servicePaymentOnSpot !== false ? 'Pagamento na Hora · Agendamento' : 'Serviço Incluso'}
+                  </span>
+                </div>
+                {viewingProduct.serviceDescription && (
+                  <p style={{ margin: '0.25rem 0 0.5rem 0', fontSize: '0.86rem', color: '#1e40af', lineHeight: 1.45 }}>
+                    {viewingProduct.serviceDescription}
+                  </p>
+                )}
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '1rem', fontSize: '0.8rem', color: '#1e3a8a', fontWeight: 600 }}>
+                  {viewingProduct.serviceDuration && <span>Duração estimada: <strong>{viewingProduct.serviceDuration}</strong></span>}
+                  <span>
+                    Valor do serviço:{' '}
+                    <strong>
+                      {Number(viewingProduct.servicePrice || 0) > 0
+                        ? `+ R$ ${Number(viewingProduct.servicePrice).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+                        : 'Incluso no valor do produto'}
+                    </strong>
+                  </span>
+                </div>
+                {viewingProduct.servicePaymentOnSpot !== false && (
+                  <div style={{ marginTop: '0.45rem', fontSize: '0.77rem', color: '#1d4ed8' }}>
+                    Ao adicionar ao carrinho e finalizar, você escolhe data e horário e uma <strong>Ordem de Serviço</strong> é aberta automaticamente — sem cobrança online antecipada.
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Descrição & Ficha Técnica / Características */}
+            {(viewingProduct.description || (Array.isArray(viewingProduct.specifications) && viewingProduct.specifications.length > 0)) && (
+              <div style={{ borderTop: '1px solid var(--glass-border)', paddingTop: '1.25rem', marginTop: '1.25rem' }}>
+                <h3 style={{ margin: '0 0 0.85rem 0', color: 'var(--text-primary)' }}>Ficha Técnica &amp; Características</h3>
+                {viewingProduct.description && (
+                  <p style={{ margin: '0 0 1rem 0', color: '#475569', fontSize: '0.9rem', lineHeight: 1.55, background: '#f8fafc', padding: '0.85rem 1rem', borderRadius: '10px', border: '1px solid #e2e8f0' }}>
+                    {viewingProduct.description}
+                  </p>
+                )}
+                {Array.isArray(viewingProduct.specifications) && viewingProduct.specifications.length > 0 && (
+                  <div style={{ border: '1px solid #e2e8f0', borderRadius: '10px', overflow: 'hidden' }}>
+                    {viewingProduct.specifications.map((spec, idx) => (
+                      <div
+                        key={`spec-view-${idx}`}
+                        style={{
+                          display: 'grid',
+                          gridTemplateColumns: 'minmax(110px, 38%) 1fr',
+                          gap: '0.75rem',
+                          padding: '0.65rem 0.9rem',
+                          background: idx % 2 === 0 ? '#f8fafc' : '#ffffff',
+                          borderTop: idx > 0 ? '1px solid #e2e8f0' : 'none',
+                          fontSize: '0.86rem'
+                        }}
+                      >
+                        <span style={{ fontWeight: 700, color: '#334155' }}>{spec.label}</span>
+                        <span style={{ color: '#0f172a' }}>{spec.value}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div style={{ borderTop: '1px solid var(--glass-border)', paddingTop: '1.5rem', marginTop: '1.25rem' }}>
               <h3 style={{ margin: '0 0 1rem 0', color: 'var(--text-primary)' }}>Opiniões do Produto</h3>
               
               {(() => {
