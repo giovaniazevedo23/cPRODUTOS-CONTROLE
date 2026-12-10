@@ -307,10 +307,12 @@ function App() {
     }
   });
   const insideApp = isRunningInAndroidApp();
+  const [authReadyState, setAuthReadyState] = useState({ resolved: false, uid: '' });
 
   useEffect(() => {
     const unsubAuth = onAuthStateChanged(auth, async (fbUser) => {
       if (fbUser) {
+        setAuthReadyState({ resolved: true, uid: fbUser.uid });
         setIsEmailVerified(!!fbUser.emailVerified);
         // Restaura sessão automaticamente caso o localStorage tenha sido limpo no WebView/navegador
         setCustomerInfo(prev => {
@@ -347,7 +349,15 @@ function App() {
           }
         }
       } else {
+        setAuthReadyState({ resolved: true, uid: '' });
         setIsEmailVerified(true);
+        // Se havia sessão antiga/inválida no cache mas o Firebase Auth não está autenticado, volta ao login limpo
+        try {
+          if (localStorage.getItem('vitrine_customer')) {
+            localStorage.removeItem('vitrine_customer');
+            setCustomerInfo(null);
+          }
+        } catch {}
       }
     });
     return () => unsubAuth();
@@ -694,43 +704,75 @@ function App() {
   const [purchaseQuantity, setPurchaseQuantity] = useState(1);
 
   useEffect(() => {
-    if (!customerInfo || !customerInfo.cnpj) {
-      const unsubComp = onSnapshot(collection(db, 'companies'), (snap) => {
+    const unsubComp = onSnapshot(
+      collection(db, 'companies'),
+      (snap) => {
         setCompanies(snap.docs.map(d => ({ id: d.id, ...d.data() })));
-      });
+      },
+      (err) => console.warn('Aviso ao ouvir empresas:', err?.code || err)
+    );
+
+    if (!customerInfo || !customerInfo.cnpj || !authReadyState.resolved || !authReadyState.uid) {
       return () => { unsubComp(); };
     }
 
     const itemsQ = query(collection(db, 'items'), where('companyCnpj', '==', customerInfo.cnpj));
-    const unsubItems = onSnapshot(itemsQ, (snap) => {
-      setCatalog(snap.docs.map(d => ({ id: d.id, ...d.data() })));
-    });
+    const unsubItems = onSnapshot(
+      itemsQ,
+      (snap) => {
+        setCatalog(snap.docs.map(d => ({ id: d.id, ...d.data() })));
+      },
+      (err) => console.warn('Aviso ao ouvir produtos:', err?.code || err)
+    );
 
-    const dealsQ = query(collection(db, 'deals'), where('companyCnpj', '==', customerInfo.cnpj));
-    const unsubDeals = onSnapshot(dealsQ, (snap) => {
-      setDeals(snap.docs.map(d => ({ id: d.id, ...d.data() })));
-    });
+    const activeUid = authReadyState.uid || customerInfo.uid || '';
+    const dealsQ = activeUid
+      ? query(collection(db, 'deals'), where('customerUid', '==', activeUid))
+      : query(collection(db, 'deals'), where('companyCnpj', '==', customerInfo.cnpj));
+    const unsubDeals = onSnapshot(
+      dealsQ,
+      (snap) => {
+        const storeCnpjDigits = String(customerInfo.cnpj || '').replace(/\D/g, '');
+        const list = snap.docs
+          .map(d => ({ id: d.id, ...d.data() }))
+          .filter(d => !storeCnpjDigits || !d.companyCnpj || String(d.companyCnpj).replace(/\D/g, '') === storeCnpjDigits);
+        setDeals(list);
+      },
+      (err) => console.warn('Aviso ao ouvir pedidos:', err?.code || err)
+    );
 
     const usersQ = query(collection(db, 'users'), where('companyCnpj', '==', customerInfo.cnpj));
-    const unsubUsers = onSnapshot(usersQ, (snap) => {
-      setUsers(snap.docs.map(d => ({ id: d.id, ...d.data() })));
-    });
+    const unsubUsers = onSnapshot(
+      usersQ,
+      (snap) => {
+        setUsers(snap.docs.map(d => ({ id: d.id, ...d.data() })));
+      },
+      () => {}
+    );
 
-    const unsubReviews = onSnapshot(collection(db, 'reviews'), (snap) => {
-      setReviews(snap.docs.map(d => ({ id: d.id, ...d.data() })));
-    });
+    const unsubReviews = onSnapshot(
+      collection(db, 'reviews'),
+      (snap) => {
+        setReviews(snap.docs.map(d => ({ id: d.id, ...d.data() })));
+      },
+      (err) => console.warn('Aviso ao ouvir avaliações:', err?.code || err)
+    );
 
-    const unsubProductReviews = onSnapshot(collection(db, 'product_reviews'), (snap) => {
-      setProductReviews(snap.docs.map(d => ({ id: d.id, ...d.data() })));
-    });
-
-    const unsubComp = onSnapshot(collection(db, 'companies'), (snap) => {
-      setCompanies(snap.docs.map(d => ({ id: d.id, ...d.data() })));
-    });
+    const unsubProductReviews = onSnapshot(
+      collection(db, 'product_reviews'),
+      (snap) => {
+        setProductReviews(snap.docs.map(d => ({ id: d.id, ...d.data() })));
+      },
+      (err) => console.warn('Aviso ao ouvir avaliações de produtos:', err?.code || err)
+    );
     
-    const unsubCoupons = onSnapshot(query(collection(db, 'coupons'), where('companyCnpj', '==', customerInfo.cnpj)), (snap) => {
-      setCoupons(snap.docs.map(d => ({ id: d.id, ...d.data() })));
-    });
+    const unsubCoupons = onSnapshot(
+      query(collection(db, 'coupons'), where('companyCnpj', '==', customerInfo.cnpj)),
+      (snap) => {
+        setCoupons(snap.docs.map(d => ({ id: d.id, ...d.data() })));
+      },
+      (err) => console.warn('Aviso ao ouvir cupons:', err?.code || err)
+    );
 
     const unsubNotifications = onSnapshot(
       query(collection(db, 'notifications'), where('companyCnpj', '==', customerInfo.cnpj)),
@@ -789,7 +831,7 @@ function App() {
       : () => {};
 
     return () => { unsubItems(); unsubComp(); unsubDeals(); unsubUsers(); unsubReviews(); unsubProductReviews(); unsubCoupons(); unsubNotifications(); unsubOsUid(); unsubOsEmail(); };
-  }, [customerInfo]);
+  }, [customerInfo, authReadyState.resolved, authReadyState.uid]);
 
   const clearLocalAccountCaches = () => {
     cloudSyncReadyRef.current = false;
