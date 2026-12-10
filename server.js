@@ -344,7 +344,8 @@ const ALLOWED_RESET_ORIGINS = [
 app.post('/api/auth/request-password-reset', async (req, res) => {
   try {
     const cleanEmail = String(req.body?.email || '').trim().toLowerCase();
-    const rawOrigin = String(req.body?.appOrigin || 'https://adm.geste.app.br').replace(/\/+$/, '');
+    let rawOrigin = String(req.body?.appOrigin || 'https://adm.geste.app.br').replace(/\/+$/, '');
+    if (rawOrigin === 'https://painel.geste.app.br') rawOrigin = 'https://adm.geste.app.br';
     const isGesteSubdomain = /^https:\/\/[a-z0-9-]+\.geste\.app\.br$/i.test(rawOrigin);
     const safeOrigin = (ALLOWED_RESET_ORIGINS.includes(rawOrigin) || isGesteSubdomain) ? rawOrigin : 'https://adm.geste.app.br';
 
