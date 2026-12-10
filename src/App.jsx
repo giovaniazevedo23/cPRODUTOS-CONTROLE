@@ -4172,7 +4172,7 @@ function App() {
             </div>
 
             {/* Grade 2x2 de Acessos em Tela Cheia */}
-            <div className="loja-hub-section-title">Minhas Compras & Atividade</div>
+            <div className="loja-hub-section-title">Minhas Compras e Atividade</div>
             <div className="loja-hub-grid">
               <button type="button" className="loja-hub-tile" onClick={() => setShowMyProfile(true)}>
                 <div className="loja-hub-tile-icon">
@@ -4227,7 +4227,7 @@ function App() {
                 onClick={handleOpenNotificationsCenter}
               >
                 <Bell size={19} style={{ color: '#FF921C' }} />
-                <span>Notificações & Promoções</span>
+                <span>Notificações e Promoções</span>
                 <span style={{
                   marginLeft: 'auto',
                   fontSize: '0.72rem',
@@ -4819,7 +4819,7 @@ function App() {
                     {hasServiceInCart && (
                       <div className="loja-cart-section-card" style={{ background: '#eff6ff', border: '1px solid #93c5fd' }}>
                         <div style={{ fontWeight: 800, fontSize: '0.88rem', color: '#1e3a8a', marginBottom: '0.35rem' }}>
-                          Agendamento de Serviço &amp; Ordem de Serviço
+                          Agendamento de Serviço e Ordem de Serviço
                         </div>
                         <div style={{ fontSize: '0.75rem', color: '#1e40af', marginBottom: '0.65rem', lineHeight: 1.4 }}>
                           {requiresOnSpotSchedule
@@ -6244,7 +6244,7 @@ function App() {
             {/* Descrição & Ficha Técnica / Características */}
             {(viewingProduct.description || (Array.isArray(viewingProduct.specifications) && viewingProduct.specifications.length > 0)) && (
               <div style={{ borderTop: '1px solid var(--glass-border)', paddingTop: '1.25rem', marginTop: '1.25rem' }}>
-                <h3 style={{ margin: '0 0 0.85rem 0', color: 'var(--text-primary)' }}>Ficha Técnica &amp; Características</h3>
+                <h3 style={{ margin: '0 0 0.85rem 0', color: 'var(--text-primary)' }}>Ficha Técnica e Características</h3>
                 {viewingProduct.description && (
                   <p style={{ margin: '0 0 1rem 0', color: '#475569', fontSize: '0.9rem', lineHeight: 1.55, background: '#f8fafc', padding: '0.85rem 1rem', borderRadius: '10px', border: '1px solid #e2e8f0' }}>
                     {viewingProduct.description}
@@ -6532,7 +6532,7 @@ function App() {
                   <Wrench size={19} />
                 </div>
                 <div>
-                  <h2 style={{ margin: 0, fontSize: '1.1rem', color: '#0f172a' }}>Meus Serviços &amp; Agendamentos</h2>
+                  <h2 style={{ margin: 0, fontSize: '1.1rem', color: '#0f172a' }}>Meus Serviços e Agendamentos</h2>
                   <div style={{ fontSize: '0.76rem', color: '#64748b' }}>Acompanhe tudo o que foi feito nos seus atendimentos ou agende um horário</div>
                 </div>
               </div>
@@ -6881,7 +6881,7 @@ function App() {
                   <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.65rem', marginTop: '0.35rem' }}>
                     <button type="button" className="btn-secondary" onClick={() => setServicesModalTab('lista')}>Voltar</button>
                     <button type="submit" className="btn-primary" disabled={isSubmittingClientOs || availableSlots.length === 0}>
-                      {isSubmittingClientOs ? 'Gerando senha...' : 'Confirmar Agendamento & Gerar Senha'}
+                      {isSubmittingClientOs ? 'Gerando senha...' : 'Confirmar Agendamento e Gerar Senha'}
                     </button>
                   </div>
                 </form>
@@ -6908,7 +6908,7 @@ function App() {
             {/* Atalho direto para Meus Serviços */}
             <div style={{ background: '#fff7ed', border: '1px solid #fed7aa', borderRadius: '12px', padding: '0.85rem 1rem', marginBottom: '1.15rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.6rem' }}>
               <div style={{ fontSize: '0.82rem', color: '#9a3412', lineHeight: 1.4, flex: '1 1 200px' }}>
-                <strong>Meus Serviços &amp; Agendamentos:</strong> acompanhe seus atendimentos, veja o que foi feito ou agende um horário.
+                <strong>Meus Serviços e Agendamentos:</strong> acompanhe seus atendimentos, veja o que foi feito ou agende um horário.
               </div>
               <button
                 type="button"
@@ -7559,7 +7559,7 @@ function App() {
                 {(notifFilterTab === 'todas' || notifFilterTab === 'pedidos') && visibleHasNfeNotification && (
                   <>
                     <div style={{ fontSize: '0.72rem', fontWeight: 800, textTransform: 'uppercase', letterSpacing: '0.06em', color: '#64748b', marginTop: '0.15rem' }}>
-                      Pedidos & Notas Fiscais
+                      Pedidos e Notas Fiscais
                     </div>
                     <SwipeDismissCard onDismiss={() => dismissNotification('nfe-alert')}>
                       <div style={{ background: '#ecfdf5', border: '1px solid #a7f3d0', borderRadius: '14px', padding: '0.85rem 0.9rem', display: 'flex', flexDirection: 'column', gap: '0.6rem', boxSizing: 'border-box' }}>
@@ -7606,7 +7606,7 @@ function App() {
                   <>
                     {visibleStoreNotifications.length > 0 && (
                       <div style={{ fontSize: '0.72rem', fontWeight: 800, textTransform: 'uppercase', letterSpacing: '0.06em', color: '#64748b', marginTop: '0.15rem' }}>
-                        Novidades & Promoções ({visibleStoreNotifications.length})
+                        Novidades e Promoções ({visibleStoreNotifications.length})
                       </div>
                     )}
                     {visibleStoreNotifications.length === 0 && (notifFilterTab === 'promocoes' || (notifFilterTab === 'todas' && visibleSellerReplies.length === 0 && !visibleHasNfeNotification)) ? (
