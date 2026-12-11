@@ -379,122 +379,12 @@ app.post('/api/auth/request-password-reset', async (req, res) => {
   }
 });
 
-// Troca segura de e-mail de um cliente — EXCLUSIVA para Administrador autenticado do GESTE Gestão
-app.post('/api/admin/update-customer-email', async (req, res) => {
-  try {
-    const authHeader = String(req.headers.authorization || '');
-    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-    const { customerUid, oldEmail, newEmail, companyCnpj, sendResetLink } = req.body || {};
-
-    const cleanOld = String(oldEmail || '').trim().toLowerCase();
-    const cleanNew = String(newEmail || '').trim().toLowerCase();
-    if (!cleanNew || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(cleanNew)) {
-      return res.status(400).json({ ok: false, error: 'O novo e-mail informado não é válido.' });
-    }
-    const domain = cleanNew.split('@')[1];
-    if (COMMON_EMAIL_TYPOS[domain]) {
-      return res.status(400).json({ ok: false, error: `Domínio "${domain}" parece incorreto. Você quis dizer "@${COMMON_EMAIL_TYPOS[domain]}"?` });
-    }
-    try {
-      const mx = await dns.promises.resolveMx(domain);
-      if (!mx || mx.length === 0) {
-        return res.status(400).json({ ok: false, error: `O domínio "@${domain}" não possui servidor de e-mail válido.` });
-      }
-    } catch {
-      return res.status(400).json({ ok: false, error: `Não encontramos servidor de e-mail para "@${domain}".` });
-    }
-
-    if (!firebaseAdminAuth || !firebaseAdminDb) {
-      return res.json({ ok: false, fallback: true, error: 'FIREBASE_SERVICE_ACCOUNT_JSON não configurado no servidor.' });
-    }
-    if (!idToken) {
-      return res.status(401).json({ ok: false, error: 'Sessão de administrador não autenticada.' });
-    }
-
-    // 1. Verifica token real do Administrador no Firebase Auth
-    const decoded = await firebaseAdminAuth.verifyIdToken(idToken);
-    const adminEmail = (decoded.email || '').trim().toLowerCase();
-    const adminSnap = await firebaseAdminDb.collection('users').doc(adminEmail).get();
-    if (!adminSnap.exists) {
-      return res.status(403).json({ ok: false, error: 'Permissão negada: usuário não encontrado na equipe.' });
-    }
-    const adminData = adminSnap.data();
-    const adminCnpjDigits = String(adminData.companyCnpj || '').replace(/\D/g, '');
-    const reqCnpjDigits = String(companyCnpj || adminData.companyCnpj || '').replace(/\D/g, '');
-    if (adminCnpjDigits && reqCnpjDigits && adminCnpjDigits !== reqCnpjDigits) {
-      return res.status(403).json({ ok: false, error: 'Você só pode alterar clientes vinculados à sua própria empresa.' });
-    }
-
-    // 2. Localiza conta no Firebase Auth (por UID ou e-mail antigo)
-    let targetUser = null;
-    if (customerUid) {
-      try { targetUser = await firebaseAdminAuth.getUser(String(customerUid)); } catch {}
-    }
-    if (!targetUser && cleanOld) {
-      try { targetUser = await firebaseAdminAuth.getUserByEmail(cleanOld); } catch {}
-    }
-
-    let authUpdated = false;
-    let resolvedUid = customerUid || targetUser?.uid || '';
-    if (targetUser) {
-      await firebaseAdminAuth.updateUser(targetUser.uid, { email: cleanNew, emailVerified: false });
-      resolvedUid = targetUser.uid;
-      authUpdated = true;
-    }
-
-    // 3. Atualiza Firestore (clientes, customers, lojas/{cnpj}/clientes e deals) + registra auditoria
-    const nowIso = new Date().toISOString();
-    const auditFields = {
-      email: cleanNew,
-      previousEmail: cleanOld || targetUser?.email || '',
-      emailChangedBy: adminEmail,
-      emailChangedAt: nowIso,
-      updatedAt: nowIso,
-    };
-
-    if (resolvedUid) {
-      await firebaseAdminDb.collection('clientes').doc(resolvedUid).set(auditFields, { merge: true });
-      await firebaseAdminDb.collection('customers').doc(resolvedUid).set(auditFields, { merge: true });
-      if (adminCnpjDigits) {
-        await firebaseAdminDb.collection('lojas').doc(adminCnpjDigits).collection('clientes').doc(resolvedUid).set(auditFields, { merge: true });
-      }
-    }
-
-    // Atualiza pedidos recentes do cliente com o novo e-mail
-    if (cleanOld && adminData.companyCnpj) {
-      const dealsSnap = await firebaseAdminDb.collection('deals')
-        .where('companyCnpj', '==', adminData.companyCnpj)
-        .where('customerEmail', '==', cleanOld)
-        .get();
-      const batch = firebaseAdminDb.batch();
-      dealsSnap.docs.forEach(d => batch.update(d.ref, { customerEmail: cleanNew }));
-      if (!dealsSnap.empty) await batch.commit();
-    }
-
-    // 4. Opcionalmente gera link direto de criação de nova senha para o novo e-mail
-    let resetUrl = '';
-    if (sendResetLink && authUpdated) {
-      try {
-        const fbLink = await firebaseAdminAuth.generatePasswordResetLink(cleanNew, {
-          url: `https://geste.app.br/?resetDone=1&email=${encodeURIComponent(cleanNew)}`,
-        });
-        const oobCode = new URL(fbLink).searchParams.get('oobCode');
-        if (oobCode) {
-          resetUrl = `https://geste.app.br/#/redefinir-senha?mode=resetPassword&oobCode=${encodeURIComponent(oobCode)}&email=${encodeURIComponent(cleanNew)}`;
-        }
-      } catch (resetErr) {
-        console.warn('Aviso ao gerar resetUrl pós-troca de e-mail:', resetErr?.message || resetErr);
-      }
-    }
-
-    return res.json({ ok: true, authUpdated, uid: resolvedUid, newEmail: cleanNew, resetUrl });
-  } catch (err) {
-    console.error('Erro update-customer-email:', err);
-    if (err?.code === 'auth/email-already-exists') {
-      return res.status(409).json({ ok: false, error: 'Este novo e-mail já está sendo usado por outra conta.' });
-    }
-    return res.status(500).json({ ok: false, error: err?.message || 'Erro ao atualizar e-mail do cliente.' });
-  }
+// Troca de e-mail de cliente desativada permanentemente por política de segurança
+app.post('/api/admin/update-customer-email', (_req, res) => {
+  return res.status(403).json({
+    ok: false,
+    error: 'Funcionalidade desativada permanentemente: nenhum usuário tem permissão para alterar o e-mail de acesso de um cliente.',
+  });
 });
 
 // =========================================================================
@@ -873,69 +763,12 @@ app.post('/api/security/seal-customer-pii', async (req, res) => {
   }
 });
 
-// Revelação sob demanda (auditada) dos dados do cofre — exclusiva para Administrador / Subadministrador da empresa
-app.post('/api/admin/reveal-customer-pii', async (req, res) => {
-  try {
-    if (!firebaseAdminAuth || !firebaseAdminDb) {
-      return res.status(503).json({ ok: false, error: 'Serviço administrativo indisponível.' });
-    }
-    const authHeader = String(req.headers.authorization || '');
-    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-    if (!idToken) {
-      return res.status(401).json({ ok: false, error: 'Sessão de gestor não autenticada.' });
-    }
-
-    const decoded = await firebaseAdminAuth.verifyIdToken(idToken);
-    const managerEmail = String(decoded.email || '').trim().toLowerCase();
-    const staffSnap = await firebaseAdminDb.collection('users').doc(managerEmail).get();
-    if (!staffSnap.exists) {
-      return res.status(403).json({ ok: false, error: 'Usuário não autorizado.' });
-    }
-    const staffData = staffSnap.data() || {};
-    const targetUid = String(req.body?.customerUid || '').trim();
-    if (!targetUid) {
-      return res.status(400).json({ ok: false, error: 'Cliente não identificado.' });
-    }
-
-    const [vaultSnap, shardSnap] = await Promise.all([
-      firebaseAdminDb.collection('customer_pii_vault').doc(targetUid).get(),
-      firebaseAdminDb.collection('customer_key_shards').doc(targetUid).get(),
-    ]);
-
-    if (!vaultSnap.exists || !shardSnap.exists) {
-      return res.status(404).json({ ok: false, error: 'Este cliente ainda não possui registro selado no cofre em camadas.' });
-    }
-
-    const vaultData = vaultSnap.data() || {};
-    const shardData = shardSnap.data() || {};
-    const managerCnpjDigits = String(staffData.companyCnpj || '').replace(/\D/g, '');
-    const vaultCnpjDigits = String(vaultData.cnpjDigits || vaultData.companyCnpj || '').replace(/\D/g, '');
-    if (managerCnpjDigits && vaultCnpjDigits && managerCnpjDigits !== vaultCnpjDigits) {
-      return res.status(403).json({ ok: false, error: 'Acesso negado: este cliente pertence a outra empresa.' });
-    }
-
-    const decrypted = unsealSplitEnvelope(vaultData, shardData, vaultCnpjDigits);
-    if (!decrypted) {
-      return res.status(500).json({ ok: false, error: 'Falha ao validar integridade criptográfica do cofre.' });
-    }
-
-    // Registra log imutável de auditoria LGPD (quem revelou, quando e qual cliente)
-    try {
-      await firebaseAdminDb.collection('security_audit_logs').add({
-        action: 'REVEAL_CUSTOMER_PII',
-        actorEmail: managerEmail,
-        actorRole: staffData.role,
-        companyCnpj: staffData.companyCnpj || '',
-        targetCustomerUid: targetUid,
-        at: new Date().toISOString(),
-      });
-    } catch {}
-
-    return res.json({ ok: true, data: decrypted });
-  } catch (err) {
-    console.error('Erro reveal-customer-pii:', err);
-    return res.status(500).json({ ok: false, error: 'Erro ao revelar dados protegidos.' });
-  }
+// Revelação de dados do cofre desativada permanentemente por política de segurança
+app.post('/api/admin/reveal-customer-pii', (_req, res) => {
+  return res.status(403).json({
+    ok: false,
+    error: 'Funcionalidade desativada permanentemente: nenhum usuário tem autoridade para revelar dados selados no cofre.',
+  });
 });
 
 // =========================================================================
