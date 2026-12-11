@@ -1323,12 +1323,13 @@ async function logSystemIncidentServer({
 
 async function resolveStoreContactInfo(companyCnpj) {
   const cnpjDigits = String(companyCnpj || '').replace(/\D/g, '');
-  let storeName = 'Loja GESTE';
+  let storeName = 'Resende Auto Peças';
   let storeEmail = '';
   let formattedCnpj = String(companyCnpj || '');
+  let storeSlug = '';
 
   if (!firebaseAdminDb || !cnpjDigits) {
-    return { storeName, storeEmail, formattedCnpj, cnpjDigits };
+    return { storeName, storeEmail, formattedCnpj, cnpjDigits, storeSiteUrl: 'https://geste.app.br' };
   }
 
   try {
@@ -1339,8 +1340,10 @@ async function resolveStoreContactInfo(companyCnpj) {
       if (dDigits === cnpjDigits) {
         storeName = data.name || storeName;
         formattedCnpj = data.cnpj || formattedCnpj;
-        if (data.email && /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(String(data.email).trim())) {
-          storeEmail = String(data.email).trim().toLowerCase();
+        storeSlug = String(data.slug || '').trim().toLowerCase();
+        const preferred = String(data.supportEmail || data.email || '').trim().toLowerCase();
+        if (preferred && /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(preferred)) {
+          storeEmail = preferred;
         }
         break;
       }
@@ -1372,7 +1375,8 @@ async function resolveStoreContactInfo(companyCnpj) {
     }
   }
 
-  return { storeName, storeEmail, formattedCnpj, cnpjDigits };
+  const storeSiteUrl = storeSlug ? `https://${storeSlug}.geste.app.br` : 'https://geste.app.br';
+  return { storeName, storeEmail, formattedCnpj, cnpjDigits, storeSiteUrl };
 }
 
 async function verifyStoreStaffRequest(req, requestedCnpj) {
@@ -1530,7 +1534,7 @@ app.post('/api/store/support-notify', async (req, res) => {
       hasAttachment,
     } = req.body || {};
 
-    const { storeName, storeEmail, formattedCnpj } = await resolveStoreContactInfo(companyCnpj);
+    const { storeName, storeEmail, formattedCnpj, storeSiteUrl } = await resolveStoreContactInfo(companyCnpj);
     const cleanCustEmail = String(customerEmail || '').trim().toLowerCase();
     const safeProto = String(protocol || (ticketId ? ticketId.slice(-6).toUpperCase() : '000000'));
     const safeCategory = String(category || 'Atendimento');
@@ -1575,11 +1579,19 @@ app.post('/api/store/support-notify', async (req, res) => {
         subject: `[${safeCategory}] Protocolo #${safeProto} — ${customerName || 'Cliente'}`,
         html: storeHtml,
         replyTo: cleanCustEmail || undefined,
-        fromName: `${storeName} via GESTE`,
+        fromName: storeName,
         companyCnpj: formattedCnpj,
       });
       storeNotified = storeRes.ok;
       if (storeRes.fallbackRequired) fallbackRequired = true;
+      if (ticketId && firebaseAdminDb) {
+        try {
+          await firebaseAdminDb.collection('support_tickets').doc(String(ticketId)).set({
+            notifiedStoreEmail: storeEmail,
+            storeEmailSent: storeNotified,
+          }, { merge: true });
+        } catch {}
+      }
     } else {
       await logSystemIncidentServer({
         companyCnpj: formattedCnpj,
@@ -1610,7 +1622,7 @@ app.post('/api/store/support-notify', async (req, res) => {
               ${dealId ? `<div><strong>Pedido:</strong> #${String(dealId).slice(-6)}</div>` : ''}
               <div><strong>Status:</strong> Aberto (aguardando resposta da loja)</div>
             </div>
-            <p style="margin: 0 0 12px;">Você pode acompanhar o andamento e as respostas diretamente na sua conta da loja em <strong>Suporte → Meus Chamados</strong>, ou responder a este e-mail.</p>
+            <p style="margin: 0 0 12px;">Você pode acompanhar o andamento e as respostas diretamente no site <a href="${storeSiteUrl}" style="color: #ea580c; font-weight: 700;">${storeSiteUrl.replace(/^https?:\/\//, '')}</a> em <strong>Suporte → Meus Chamados</strong>, ou responder diretamente a este e-mail.</p>
             <p style="margin: 0; color: #64748b; font-size: 13px;">Atenciosamente,<br/>Equipe ${storeName}</p>
           </div>
         </div>

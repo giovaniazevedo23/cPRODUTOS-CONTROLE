@@ -906,7 +906,7 @@ function App() {
           subject,
           html,
           replyTo,
-          fromName: fromName || activeStoreCompany?.name || 'GESTE Loja',
+          fromName: fromName || activeStoreCompany?.name || companies[0]?.name || 'Resende Auto Peças',
           companyCnpj: companyCnpj || customerInfo?.cnpj || '',
         }),
       });
@@ -1377,43 +1377,39 @@ function App() {
   }, []);
 
   const sendBrandedCustomerResetEmail = async (targetEmail, resetUrl) => {
+    const brandName = resolvedCompanyFromUrl?.name || activeStoreCompany?.name || companies[0]?.name || 'Resende Auto Peças';
+    const brandLogoUrl = resolvedCompanyFromUrl?.logoUrl || activeStoreCompany?.logoUrl || 'https://adm.geste.app.br/favicon.jpg';
     const resetHtml = `
-      <div style="font-family: 'Segoe UI', Arial, sans-serif; color: #1F2937; max-width: 560px; margin: 0 auto; background: #ffffff; border-radius: 16px; overflow: hidden; border: 1px solid #E5E7EB; box-shadow: 0 10px 28px rgba(15, 23, 42, 0.08);">
-        <div style="background: linear-gradient(135deg, #FF921C 0%, #ECA427 100%); padding: 28px 24px; text-align: center; color: #ffffff;">
-          <img src="https://adm.geste.app.br/favicon.jpg" alt="GESTE Loja" style="width: 68px; height: 68px; border-radius: 16px; border: 3px solid rgba(255,255,255,0.85); margin-bottom: 10px; box-shadow: 0 4px 12px rgba(0,0,0,0.15);" />
-          <h1 style="margin: 0; font-size: 23px; font-weight: 800; letter-spacing: -0.01em;">GESTE Loja</h1>
-          <p style="margin: 6px 0 0; font-size: 13px; opacity: 0.95;">Redefinição Segura de Senha</p>
+      <div style="font-family: Arial, Helvetica, sans-serif; color: #1F2937; max-width: 560px; margin: 0 auto; background: #ffffff; border-radius: 14px; overflow: hidden; border: 1px solid #E5E7EB;">
+        <div style="background: #FF921C; padding: 24px 20px; text-align: center; color: #ffffff;">
+          <img src="${brandLogoUrl}" alt="${brandName}" style="width: 60px; height: 60px; border-radius: 14px; object-fit: cover; border: 2px solid rgba(255,255,255,0.85); margin-bottom: 8px; background: #fff;" />
+          <h1 style="margin: 0; font-size: 22px; font-weight: 800;">${brandName}</h1>
+          <p style="margin: 4px 0 0; font-size: 13px; opacity: 0.95;">Redefinição Segura de Senha</p>
         </div>
-        <div style="padding: 28px 28px 24px;">
+        <div style="padding: 26px 24px;">
           <p style="font-size: 15px; color: #111827; margin-top: 0;">Olá,</p>
           <p style="font-size: 14.5px; line-height: 1.6; color: #374151;">
-            Recebemos uma solicitação para criar uma nova senha para sua conta <strong>${targetEmail}</strong> na <strong>GESTE Loja</strong>.
+            Recebemos uma solicitação para criar uma nova senha para sua conta <strong>${targetEmail}</strong> na loja <strong>${brandName}</strong>.
           </p>
-          <div style="text-align: center; margin: 26px 0;">
-            <a href="${resetUrl}" style="display: inline-block; background: linear-gradient(135deg, #FF921C 0%, #EA580C 100%); color: #ffffff; text-decoration: none; font-weight: 800; font-size: 15px; padding: 14px 30px; border-radius: 12px; box-shadow: 0 6px 16px rgba(255, 146, 28, 0.35);">
-              Redefinir Minha Senha Agora
+          <div style="text-align: center; margin: 24px 0;">
+            <a href="${resetUrl}" style="display: inline-block; background: #FF921C; color: #ffffff; text-decoration: none; font-weight: 800; font-size: 15px; padding: 13px 28px; border-radius: 10px;">
+              Redefinir Minha Senha
             </a>
           </div>
-          <div style="background: #FFF7ED; border: 1px solid #FED7AA; border-radius: 12px; padding: 14px 16px; margin-bottom: 18px;">
-            <div style="font-size: 12.5px; font-weight: 700; color: #9A3412; margin-bottom: 4px;">Acesso automático após salvar</div>
-            <div style="font-size: 12.5px; color: #7C2D12; line-height: 1.5;">
-              Assim que você criar e salvar sua nova senha na tela da GESTE Loja, entraremos automaticamente na sua conta.
-            </div>
-          </div>
-          <p style="font-size: 12px; color: #6B7280; line-height: 1.5; margin-bottom: 0;">
+          <p style="font-size: 12.5px; color: #6B7280; line-height: 1.5; margin-bottom: 0;">
             Se você não solicitou essa alteração, basta ignorar este e-mail — sua conta continua segura.
           </p>
         </div>
-        <div style="background: #F8FAFC; border-top: 1px solid #E5E7EB; padding: 14px 20px; text-align: center; font-size: 11.5px; color: #94A3B8;">
-          GESTE Loja • Compras Online Seguras &copy; ${new Date().getFullYear()}
+        <div style="background: #F8FAFC; border-top: 1px solid #E5E7EB; padding: 12px 20px; text-align: center; font-size: 11.5px; color: #94A3B8;">
+          ${brandName} &copy; ${new Date().getFullYear()}
         </div>
       </div>
     `;
     await sendEmailPreferServer({
       to: targetEmail,
-      subject: 'Redefinir sua senha de acesso — GESTE Loja',
+      subject: `Redefinir sua senha de acesso — ${brandName}`,
       html: resetHtml,
-      fromName: 'GESTE Loja',
+      fromName: brandName,
     });
   };
 
@@ -1737,28 +1733,28 @@ function App() {
 
   const sendOtpCodeEmail = async (targetEmail, userName, code) => {
     const formattedCode = `${code.slice(0, 3)} ${code.slice(3)}`;
+    const brandNameOtp = resolvedCompanyFromUrl?.name || activeStoreCompany?.name || companies[0]?.name || 'Resende Auto Peças';
     const otpHtml = `
-      <div style="font-family: 'Segoe UI', Arial, sans-serif; color: #1F2937; max-width: 560px; margin: 0 auto; background: #ffffff; padding: 32px; border-radius: 14px; border-top: 5px solid #FF921C; box-shadow: 0 8px 24px rgba(0,0,0,0.08);">
-        <div style="text-align: center; margin-bottom: 24px;">
-          <img src="https://adm.geste.app.br/favicon.jpg" alt="GESTE" style="width: 68px; height: 68px; border-radius: 14px; margin-bottom: 10px;" />
-          <h1 style="color: #FF921C; margin: 0; font-size: 24px; font-weight: 800;">GESTE Loja</h1>
+      <div style="font-family: Arial, Helvetica, sans-serif; color: #1F2937; max-width: 560px; margin: 0 auto; background: #ffffff; padding: 28px; border-radius: 12px; border: 1px solid #E5E7EB; border-top: 5px solid #FF921C;">
+        <div style="text-align: center; margin-bottom: 20px;">
+          <h1 style="color: #FF921C; margin: 0; font-size: 22px; font-weight: 800;">${brandNameOtp}</h1>
           <p style="color: #64748B; font-size: 13px; margin: 4px 0 0;">Confirmação de E-mail</p>
         </div>
         <p style="font-size: 15px; color: #374151;">Olá, <strong>${userName || 'Cliente'}</strong>,</p>
-        <p style="font-size: 15px; line-height: 1.6; color: #4B5563;">Para confirmar que este e-mail realmente pertence a você e concluir seu cadastro com segurança na <strong>GESTE Loja</strong>, digite o código abaixo no aplicativo ou site:</p>
-        <div style="background: #FFF7ED; border: 2px dashed #FF921C; border-radius: 12px; padding: 20px; text-align: center; margin: 24px 0;">
-          <div style="font-size: 12px; text-transform: uppercase; letter-spacing: 1.5px; color: #9A3412; font-weight: 700; margin-bottom: 6px;">Seu código de verificação</div>
-          <div style="font-size: 36px; font-weight: 800; letter-spacing: 6px; color: #111827;">${formattedCode}</div>
-          <div style="font-size: 12px; color: #64748B; margin-top: 8px;">Válido por 10 minutos • Não compartilhe este código</div>
+        <p style="font-size: 14.5px; line-height: 1.6; color: #4B5563;">Para confirmar seu e-mail e concluir seu cadastro com segurança na loja <strong>${brandNameOtp}</strong>, digite o código abaixo:</p>
+        <div style="background: #FFF7ED; border: 2px dashed #FF921C; border-radius: 10px; padding: 18px; text-align: center; margin: 22px 0;">
+          <div style="font-size: 12px; text-transform: uppercase; letter-spacing: 1px; color: #9A3412; font-weight: 700; margin-bottom: 6px;">Seu código de verificação</div>
+          <div style="font-size: 34px; font-weight: 800; letter-spacing: 6px; color: #111827;">${formattedCode}</div>
+          <div style="font-size: 12px; color: #64748B; margin-top: 6px;">Válido por 10 minutos • Não compartilhe este código</div>
         </div>
-        <p style="font-size: 13px; color: #6B7280; text-align: center;">Se você não solicitou este cadastro, basta ignorar este e-mail — nenhuma conta será criada.</p>
+        <p style="font-size: 12.5px; color: #6B7280; text-align: center;">Se você não solicitou este cadastro, basta ignorar este e-mail.</p>
       </div>
     `;
     await sendEmailPreferServer({
       to: targetEmail,
-      subject: `${code} é o seu código de verificação — GESTE Loja`,
+      subject: `${code} é o seu código de verificação — ${brandNameOtp}`,
       html: otpHtml,
-      fromName: 'GESTE Loja',
+      fromName: brandNameOtp,
     });
   };
 
@@ -3576,10 +3572,18 @@ function App() {
     }
   };
 
+  const primaryDisplayCompany = resolvedCompanyFromUrl || activeStoreCompany || companies[0] || null;
+  const storeBrandName = primaryDisplayCompany?.name || 'Resende Auto Peças';
+  const storeBrandLogo = primaryDisplayCompany?.logoUrl || logo;
+
+  useEffect(() => {
+    try { document.title = `${storeBrandName} — Loja Online`; } catch {}
+  }, [storeBrandName]);
+
   if (passwordResetChallenge) {
     return (
       <ResetPasswordPage
-        appName="GESTE Loja"
+        appName={storeBrandName}
         status={passwordResetChallenge.status}
         email={passwordResetChallenge.email}
         errorMsg={passwordResetChallenge.errorMsg}
@@ -3602,9 +3606,9 @@ function App() {
             <div className="responsive-admin-login-form-container">
               <div className="responsive-admin-login-inner">
                 <div className="responsive-admin-login-brand">
-                  <img src={logo} alt="Logo GESTE" className="login-brand-logo" />
-                  <h2>{resolvedCompanyFromUrl ? `Bem-vindo à ${resolvedCompanyFromUrl.name}` : 'Bem-vindo à Loja'}</h2>
-                  <p>Entre com seu e-mail e senha para explorar o catálogo com segurança.</p>
+                  <img src={storeBrandLogo} alt={storeBrandName} className="login-brand-logo" />
+                  <h2>Bem-vindo à {storeBrandName}</h2>
+                  <p>Entre com seu e-mail e senha para explorar nossas peças e acompanhar seus pedidos.</p>
                 </div>
 
                 <div className="login-mode-switch">
@@ -7773,7 +7777,7 @@ function App() {
           color: 'var(--text-secondary)',
           borderTop: '1px solid var(--glass-border)'
         }}>
-          © 2026 Direitos Reservados GESTE
+          © 2026 {storeBrandName} · Loja Online Oficial
         </footer>
       )}
 
