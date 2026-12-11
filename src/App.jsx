@@ -927,6 +927,103 @@ function App() {
     return true;
   };
 
+  // Auto-calcula o frete automaticamente ao abrir o carrinho ou um produto quando o cliente já tem CEP cadastrado
+  useEffect(() => {
+    const savedZip = String(customerInfo?.zip || '').replace(/\D/g, '');
+    if (savedZip.length !== 8) return;
+    if (!isCartOpen && !viewingProduct) return;
+    if (!shippingZipInput) setShippingZipInput(customerInfo.zip);
+    const alreadySameZip = String(shippingCalcState.result?.destinationAddress?.cep || '').replace(/\D/g, '') === savedZip;
+    if (!alreadySameZip && !shippingCalcState.loading) {
+      const targetSub = isCartOpen
+        ? cart.reduce((a, c) => a + (Number(c.price || 0) * c.cartQuantity), 0)
+        : Number(viewingProduct?.price || 0);
+      const targetFree = isCartOpen
+        ? (cart.length > 0 && cart.every(c => !!c.freeShipping))
+        : !!viewingProduct?.freeShipping;
+      handleCalculateShipping(savedZip, targetSub, targetFree);
+    }
+  }, [isCartOpen, viewingProduct?.id, customerInfo?.zip]);
+
+  const handleSaveCepAddressToProfile = async (destAddr) => {
+    if (!customerInfo || !destAddr?.cep) return;
+    const updatedCust = {
+      ...customerInfo,
+      zip: destAddr.cep,
+      address: destAddr.street || customerInfo.address || '',
+      neighborhood: destAddr.neighborhood || customerInfo.neighborhood || '',
+      city: destAddr.city || customerInfo.city || '',
+      state: destAddr.state || customerInfo.state || '',
+    };
+    setCustomerInfo(updatedCust);
+    try { localStorage.setItem('vitrine_customer', JSON.stringify(updatedCust)); } catch {}
+    const uid = customerInfo.uid || auth.currentUser?.uid;
+    if (uid) {
+      try {
+        await setDoc(doc(db, 'clientes', uid), {
+          zip: updatedCust.zip,
+          address: updatedCust.address,
+          neighborhood: updatedCust.neighborhood,
+          city: updatedCust.city,
+          state: updatedCust.state,
+          updatedAt: new Date().toISOString(),
+        }, { merge: true });
+      } catch {}
+    }
+    alert('Endereço e CEP salvos no seu perfil para suas próximas compras!');
+  };
+
+  const renderShippingResultBox = (res) => {
+    if (!res) return null;
+    const okRadius = Boolean(res.withinRadius);
+    const savedDigits = String(customerInfo?.zip || '').replace(/\D/g, '');
+    const destDigits = String(res.destinationAddress?.cep || '').replace(/\D/g, '');
+    const canSaveToProfile = Boolean(customerInfo && res.destinationAddress?.city && destDigits && destDigits !== savedDigits);
+
+    return (
+      <div style={{
+        marginTop: '0.55rem', padding: '0.7rem 0.85rem', borderRadius: '10px', fontSize: '0.78rem', lineHeight: 1.45,
+        background: okRadius ? '#f0fdf4' : '#fffbeb',
+        border: okRadius ? '1px solid #bbf7d0' : '1px solid #fde68a',
+        color: okRadius ? '#166534' : '#92400e',
+      }}>
+        <div style={{ fontWeight: 800, fontSize: '0.82rem' }}>{res.message}</div>
+        {res.estimatedText && <div style={{ fontSize: '0.74rem', marginTop: '2px' }}>{res.estimatedText}</div>}
+        {(res.originAddress?.label || res.destinationAddress?.label) && (
+          <div style={{ marginTop: '0.45rem', paddingTop: '0.45rem', borderTop: `1px dashed ${okRadius ? '#86efac' : '#fcd34d'}`, fontSize: '0.73rem', display: 'flex', flexDirection: 'column', gap: '2px' }}>
+            {res.originAddress?.label && (
+              <div><strong>Saída (Loja):</strong> {res.originAddress.label}</div>
+            )}
+            {res.destinationAddress?.label && (
+              <div><strong>Destino (Seu CEP):</strong> {res.destinationAddress.label}</div>
+            )}
+          </div>
+        )}
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.45rem', marginTop: '0.45rem' }}>
+          {res.googleMapsRouteUrl && (
+            <a
+              href={res.googleMapsRouteUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              style={{ color: '#2563eb', fontWeight: 700, fontSize: '0.74rem', textDecoration: 'underline' }}
+            >
+              Conferir rota no Google Maps ↗
+            </a>
+          )}
+          {canSaveToProfile && (
+            <button
+              type="button"
+              onClick={() => handleSaveCepAddressToProfile(res.destinationAddress)}
+              style={{ background: '#ffffff', border: '1px solid #86efac', color: '#15803d', borderRadius: '7px', padding: '0.25rem 0.55rem', fontSize: '0.72rem', fontWeight: 700, cursor: 'pointer' }}
+            >
+              Salvar CEP no meu perfil
+            </button>
+          )}
+        </div>
+      </div>
+    );
+  };
+
   // Reporta automaticamente falhas técnicas reais para a aba "Falhas e Erros" do painel da loja
   const reportStoreIncident = ({ module = 'Loja', severity = 'Média', title, details = '', dealId = '', ticketId = '' }) => {
     if (!title) return;
@@ -4507,53 +4604,76 @@ function App() {
           const activeOffers = catalog.filter(i => i.isOffer && (!i.offerEndsAt || new Date(i.offerEndsAt).getTime() > Date.now()));
           
           if (activeTab === 'produtos' && !searchTerm && activeOffers.length > 0) {
+            const earliestOffer = [...activeOffers].sort((a,b) => new Date(a.offerEndsAt || '2099-01-01').getTime() - new Date(b.offerEndsAt || '2099-01-01').getTime())[0];
+            const endsAt = earliestOffer?.offerEndsAt || new Date(new Date().setHours(23,59,59,999)).toISOString();
             return (
-              <div style={{ marginBottom: '2rem', background: '#fff', borderRadius: '8px', padding: '1rem', boxShadow: '0 2px 8px rgba(0,0,0,0.05)' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '1rem', marginBottom: '1rem' }}>
-                  <h2 style={{ margin: 0, color: 'var(--danger)', display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '1.2rem', textTransform: 'uppercase' }}>
-                    Ofertas  Relâmpago
-                  </h2>
-                  
-                  {(() => {
-                    const earliestOffer = [...activeOffers].sort((a,b) => new Date(a.offerEndsAt || '2099-01-01').getTime() - new Date(b.offerEndsAt || '2099-01-01').getTime())[0];
-                    if (earliestOffer) {
-                      const endsAt = earliestOffer.offerEndsAt || new Date(new Date().setHours(23,59,59,999)).toISOString();
-                      return <Countdown endsAt={endsAt} />;
-                    }
-                    return null;
-                  })()}
+              <section className="geste-deals-showcase">
+                <div className="geste-deals-header">
+                  <div className="geste-deals-title-group">
+                    <span className="geste-deals-kicker">Seleção Especial · {activeStoreCompany?.name || 'Resende Auto Peças'}</span>
+                    <h2 className="geste-deals-heading">Preços Especiais da Semana</h2>
+                    <p className="geste-deals-sub">Peças de moto e bicicleta selecionadas com desconto por tempo limitado.</p>
+                  </div>
+                  <div className="geste-deals-actions">
+                    <div className="geste-deals-timer-wrap">
+                      <span className="geste-deals-timer-label">Termina em</span>
+                      <Countdown endsAt={endsAt} />
+                    </div>
+                    <button
+                      type="button"
+                      className="geste-deals-all-btn"
+                      onClick={() => setActiveTab('ofertas')}
+                    >
+                      Explorar todas as ofertas →
+                    </button>
+                  </div>
+                </div>
 
-                  <div style={{ marginLeft: 'auto', color: 'var(--danger)', fontSize: '0.9rem', cursor: 'pointer' }} onClick={() => setActiveTab('ofertas')}>Ver Tudo &gt;</div>
+                <div className="geste-deals-track">
+                  {activeOffers.map(item => {
+                    const origPrice = Number(item.originalPrice || 0);
+                    const curPrice = Number(item.price || 0);
+                    const realDiscountPct = origPrice > curPrice ? Math.round(((origPrice - curPrice) / origPrice) * 100) : 0;
+                    const photo = (Array.isArray(item.imageUrls) && item.imageUrls[0]) || item.imageUrl || '';
+                    return (
+                      <article
+                        key={`offer-${item.id}`}
+                        className="geste-deal-card"
+                        onClick={() => handleViewProduct(item)}
+                      >
+                        <div className="geste-deal-photo-wrap">
+                          {realDiscountPct > 0 && (
+                            <span className="geste-deal-pct-pill">-{realDiscountPct}% OFF</span>
+                          )}
+                          {photo ? (
+                            <img src={photo} alt={item.name} className="geste-deal-photo" />
+                          ) : (
+                            <Package size={44} color="#94a3b8" />
+                          )}
+                        </div>
+                        <div className="geste-deal-info">
+                          <span className="geste-deal-cat">{item.category || 'Peça'}</span>
+                          <h3 className="geste-deal-name">{item.name}</h3>
+                          <div className="geste-deal-pricing">
+                            {origPrice > curPrice && (
+                              <span className="geste-deal-old">
+                                R$ {origPrice.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                              </span>
+                            )}
+                            <span className="geste-deal-price">
+                              R$ {curPrice.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                            </span>
+                          </div>
+                          <div className="geste-deal-foot">
+                            <span>{item.quantity} un. em estoque</span>
+                            <span className="geste-deal-cta">Ver peça →</span>
+                          </div>
+                        </div>
+                      </article>
+                    );
+                  })}
                 </div>
-                
-                <div style={{ display: 'flex', overflowX: 'auto', gap: '1rem', paddingBottom: '0.5rem', scrollbarWidth: 'thin' }}>
-                  {activeOffers.map(item => (
-                <div key={`offer-${item.id}`} onClick={() => handleViewProduct(item)} style={{ minWidth: '180px', maxWidth: '180px', cursor: 'pointer', position: 'relative', display: 'flex', flexDirection: 'column' }}>
-                  <div style={{ position: 'absolute', top: 0, right: 0, background: '#ff7700', color: 'white', padding: '0.1rem 0.4rem', fontSize: '0.8rem', fontWeight: 'bold', zIndex: 2 }}>
-                    -{Math.floor(Math.random() * 50 + 10)}%
-                  </div>
-                  <div style={{ position: 'absolute', top: 0, left: 0, background: 'var(--danger)', color: 'white', padding: '0.1rem 0.4rem', fontSize: '0.7rem', fontWeight: 'bold', zIndex: 2 }}>
-                    Oficial
-                  </div>
-                  
-                  {item.imageUrl ? (
-                    <img src={item.imageUrl} alt={item.name} style={{ width: '100%', height: '180px', objectFit: 'contain', background: '#fff' }} />
-                  ) : (
-                    <div style={{ width: '100%', height: '180px', background: 'var(--background-color)', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '3rem' }}>
-                      📦
-                    </div>
-                  )}
-                  
-                  <div style={{ padding: '0.5rem 0', textAlign: 'center', flex: 1, display: 'flex', flexDirection: 'column', justifyContent: 'flex-end' }}>
-                    <div style={{ color: '#ff7700', fontWeight: 'bold', fontSize: '1.2rem' }}>R$ {Number(item.price).toLocaleString('pt-BR', {minimumFractionDigits: 2, maximumFractionDigits: 2})}</div>
-                    <div style={{ background: 'linear-gradient(90deg, #ff4e00 0%, #ff9500 100%)', color: 'white', fontSize: '0.75rem', fontWeight: 'bold', borderRadius: '10px', padding: '0.2rem', marginTop: '0.25rem', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '0.25rem' }}>
-                      🔥 {item.sold || Math.floor(Math.random() * 50 + 5)} ITENS VENDIDOS
-                    </div>
-                  </div>
-                </div>
-              ))}
-            </div>
-          </div>
+              </section>
             );
           }
           return null;
@@ -4802,36 +4922,31 @@ function App() {
           (!c.minPurchaseValue || cartSubtotal >= c.minPurchaseValue)
         );
 
+        const unitsForCart = Array.isArray(activeStoreCompany?.serviceUnits) ? activeStoreCompany.serviceUnits : [];
+
         return (
-          <div
-            className="modal-overlay loja-cart-overlay"
-            onClick={() => setIsCartOpen(false)}
-          >
-            <div
-              className="loja-cart-sheet"
-              onClick={(e) => e.stopPropagation()}
-            >
-              {/* Cabeçalho fixo do Carrinho */}
-              <div className="loja-cart-header">
-                <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem' }}>
+          <div className="ml-cart-page-overlay">
+            <div className="ml-cart-page-container">
+              {/* Cabeçalho superior de largura total */}
+              <div className="ml-cart-topbar">
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', flexWrap: 'wrap' }}>
                   <button
                     type="button"
                     onClick={() => setIsCartOpen(false)}
-                    className="loja-cart-back-btn"
-                    aria-label="Fechar carrinho"
+                    className="ml-back-btn"
                   >
-                    <ArrowLeft size={20} />
+                    <ArrowLeft size={18} /> Continuar comprando
                   </button>
                   <div>
-                    <h2 style={{ margin: 0, fontSize: '1.1rem', fontWeight: 800, color: '#0f172a', display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
+                    <h2 style={{ margin: 0, fontSize: '1.2rem', fontWeight: 800, color: '#0f172a', display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
                       Meu Carrinho
                       {cartTotalUnits > 0 && (
-                        <span style={{ fontSize: '0.72rem', fontWeight: 700, background: '#fff7ed', color: '#c2410c', padding: '0.15rem 0.5rem', borderRadius: '999px' }}>
+                        <span style={{ fontSize: '0.75rem', fontWeight: 700, background: '#fff7ed', color: '#c2410c', padding: '0.18rem 0.6rem', borderRadius: '999px', border: '1px solid #fed7aa' }}>
                           {cartTotalUnits} {cartTotalUnits === 1 ? 'item' : 'itens'}
                         </span>
                       )}
                     </h2>
-                    <span style={{ fontSize: '0.74rem', color: '#64748b' }}>Revise seus produtos antes de finalizar</span>
+                    <span style={{ fontSize: '0.78rem', color: '#64748b' }}>Revise suas peças, endereço/CEP e forma de pagamento</span>
                   </div>
                 </div>
 
@@ -4844,127 +4959,216 @@ function App() {
                         setAppliedCoupon(null);
                       }
                     }}
-                    style={{ background: '#fef2f2', color: '#dc2626', border: '1px solid #fecaca', borderRadius: '8px', padding: '0.4rem 0.7rem', fontSize: '0.76rem', fontWeight: 700, cursor: 'pointer' }}
+                    style={{ background: '#fef2f2', color: '#dc2626', border: '1px solid #fecaca', borderRadius: '9px', padding: '0.48rem 0.85rem', fontSize: '0.8rem', fontWeight: 700, cursor: 'pointer' }}
                   >
-                    Limpar
+                    Limpar carrinho
                   </button>
                 )}
               </div>
 
-              {/* Corpo rolável do Carrinho */}
-              <div className="loja-cart-body">
-                {cart.length === 0 ? (
-                  <div style={{ background: '#ffffff', border: '1px solid #e2e8f0', borderRadius: '16px', padding: '2.5rem 1.25rem', textAlign: 'center', marginTop: '1rem' }}>
-                    <ShoppingCart size={42} style={{ color: '#cbd5e1', marginBottom: '0.75rem' }} />
-                    <div style={{ fontWeight: 800, fontSize: '1.05rem', color: '#0f172a' }}>Seu carrinho está vazio</div>
-                    <p style={{ fontSize: '0.84rem', color: '#64748b', margin: '0.35rem 0 1.25rem' }}>
-                      Explore os produtos e ofertas da loja para adicionar itens ao seu pedido.
-                    </p>
-                    <button
-                      type="button"
-                      className="btn-primary"
-                      style={{ margin: '0 auto', padding: '0.75rem 1.4rem', borderRadius: '12px' }}
-                      onClick={() => setIsCartOpen(false)}
-                    >
-                      Explorar Produtos
-                    </button>
-                  </div>
-                ) : (
-                  <>
-                    {/* Lista de Produtos no Carrinho */}
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
-                      {cart.map((c, i) => {
-                        const thumb = (Array.isArray(c.imageUrls) && c.imageUrls[0]) || c.imageUrl || '';
-                        const maxStock = Number(c.quantity) || 99;
-                        return (
-                          <div key={`${c.sku}-${c.salesperson || i}`} className="loja-cart-item-card">
-                            <div className="loja-cart-item-thumb">
-                              {thumb ? (
-                                <img src={thumb} alt={c.name} />
-                              ) : (
-                                <Package size={24} color="#94a3b8" />
-                              )}
-                            </div>
-
-                            <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: '0.3rem' }}>
-                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '0.5rem' }}>
-                                <div style={{ fontWeight: 700, fontSize: '0.92rem', color: '#0f172a', lineHeight: 1.25 }}>
-                                  {c.name}
-                                </div>
-                                <button
-                                  type="button"
-                                  aria-label="Remover item"
-                                  onClick={() => setCart(cart.filter((_, idx) => idx !== i))}
-                                  style={{ background: 'transparent', border: 'none', color: '#ef4444', cursor: 'pointer', padding: '2px', flexShrink: 0 }}
-                                >
-                                  <Trash2 size={17} />
-                                </button>
+              {cart.length === 0 ? (
+                <div style={{ background: '#ffffff', border: '1px solid #e2e8f0', borderRadius: '16px', padding: '3.5rem 1.5rem', textAlign: 'center', marginTop: '1rem' }}>
+                  <ShoppingCart size={48} style={{ color: '#cbd5e1', marginBottom: '0.85rem' }} />
+                  <div style={{ fontWeight: 800, fontSize: '1.15rem', color: '#0f172a' }}>Seu carrinho está vazio</div>
+                  <p style={{ fontSize: '0.88rem', color: '#64748b', margin: '0.4rem 0 1.4rem' }}>
+                    Explore as peças e ofertas da {activeStoreCompany?.name || 'loja'} para montar seu pedido.
+                  </p>
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    style={{ margin: '0 auto', padding: '0.8rem 1.6rem', borderRadius: '12px' }}
+                    onClick={() => setIsCartOpen(false)}
+                  >
+                    Explorar Produtos
+                  </button>
+                </div>
+              ) : (
+                <div className="ml-cart-grid">
+                  {/* COLUNA ESQUERDA: Produtos + Forma de Recebimento & CEP/Endereço */}
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+                    {/* Card: Lista de Produtos */}
+                    <div className="ml-cart-panel">
+                      <h3 style={{ margin: '0 0 0.85rem', fontSize: '1rem', color: '#0f172a', borderBottom: '1px solid #f1f5f9', paddingBottom: '0.6rem' }}>
+                        Produtos Selecionados ({cartTotalUnits})
+                      </h3>
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
+                        {cart.map((c, i) => {
+                          const thumb = (Array.isArray(c.imageUrls) && c.imageUrls[0]) || c.imageUrl || '';
+                          const maxStock = Number(c.quantity) || 99;
+                          return (
+                            <div key={`${c.sku}-${i}`} className="loja-cart-item-card">
+                              <div className="loja-cart-item-thumb">
+                                {thumb ? <img src={thumb} alt={c.name} /> : <Package size={24} color="#94a3b8" />}
                               </div>
-
-                              {c.salesperson && (
-                                <div style={{ fontSize: '0.74rem', color: '#64748b' }}>
-                                  Vendedor: <strong>{c.salesperson}</strong>
-                                </div>
-                              )}
-
-                              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginTop: '0.35rem', gap: '0.5rem' }}>
-                                <div className="loja-cart-stepper">
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      if (c.cartQuantity <= 1) {
-                                        setCart(cart.filter((_, idx) => idx !== i));
-                                      } else {
-                                        setCart(cart.map((item, idx) => idx === i ? { ...item, cartQuantity: item.cartQuantity - 1 } : item));
-                                      }
-                                    }}
-                                  >
-                                    −
-                                  </button>
-                                  <span>{c.cartQuantity}</span>
-                                  <button
-                                    type="button"
-                                    disabled={c.cartQuantity >= maxStock}
-                                    onClick={() => setCart(cart.map((item, idx) => idx === i ? { ...item, cartQuantity: Math.min(maxStock, item.cartQuantity + 1) } : item))}
-                                  >
-                                    +
-                                  </button>
-                                </div>
-
-                                <div style={{ textAlign: 'right' }}>
-                                  <div style={{ fontSize: '0.72rem', color: '#94a3b8' }}>
-                                    R$ {Number(c.price).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} un.
+                              <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: '0.35rem' }}>
+                                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '0.5rem' }}>
+                                  <div>
+                                    <div style={{ fontWeight: 700, fontSize: '0.95rem', color: '#0f172a', lineHeight: 1.3 }}>{c.name}</div>
+                                    <div style={{ fontSize: '0.74rem', color: '#64748b', marginTop: '2px' }}>
+                                      SKU: {c.sku}{c.batchCode ? ` · Lote: ${c.batchCode}` : ''}
+                                    </div>
                                   </div>
-                                  <div style={{ fontWeight: 800, fontSize: '0.98rem', color: '#FF921C' }}>
-                                    R$ {(c.price * c.cartQuantity).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                                  <button
+                                    type="button"
+                                    aria-label="Remover item"
+                                    onClick={() => setCart(cart.filter((_, idx) => idx !== i))}
+                                    style={{ background: 'transparent', border: 'none', color: '#ef4444', cursor: 'pointer', padding: '4px', flexShrink: 0 }}
+                                  >
+                                    <Trash2 size={18} />
+                                  </button>
+                                </div>
+                                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginTop: '0.35rem', gap: '0.5rem' }}>
+                                  <div className="loja-cart-stepper">
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        if (c.cartQuantity <= 1) setCart(cart.filter((_, idx) => idx !== i));
+                                        else setCart(cart.map((item, idx) => idx === i ? { ...item, cartQuantity: item.cartQuantity - 1 } : item));
+                                      }}
+                                    >−</button>
+                                    <span>{c.cartQuantity}</span>
+                                    <button
+                                      type="button"
+                                      disabled={c.cartQuantity >= maxStock}
+                                      onClick={() => setCart(cart.map((item, idx) => idx === i ? { ...item, cartQuantity: Math.min(maxStock, item.cartQuantity + 1) } : item))}
+                                    >+</button>
+                                  </div>
+                                  <div style={{ textAlign: 'right' }}>
+                                    <div style={{ fontSize: '0.74rem', color: '#94a3b8' }}>
+                                      R$ {Number(c.price).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} un.
+                                    </div>
+                                    <div style={{ fontWeight: 800, fontSize: '1.05rem', color: '#FF921C' }}>
+                                      R$ {(c.price * c.cartQuantity).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                                    </div>
                                   </div>
                                 </div>
                               </div>
                             </div>
-                          </div>
-                        );
-                      })}
+                          );
+                        })}
+                      </div>
                     </div>
 
+                    {/* Card: Forma de Recebimento, Endereço do Perfil e Cálculo de Distância por CEP */}
+                    <div className="ml-cart-panel">
+                      <h3 style={{ margin: '0 0 0.85rem', fontSize: '1rem', color: '#0f172a', display: 'flex', alignItems: 'center', gap: '0.45rem', borderBottom: '1px solid #f1f5f9', paddingBottom: '0.6rem' }}>
+                        <MapPin size={18} color="#FF921C" /> Recebimento e Endereço
+                      </h3>
+
+                      {canDeliverStore && canPickupStore && (
+                        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.7rem', marginBottom: '0.9rem' }}>
+                          <button
+                            type="button"
+                            onClick={() => setFulfillmentType('entrega')}
+                            style={{
+                              padding: '0.85rem 0.9rem', borderRadius: '12px', textAlign: 'left', cursor: 'pointer',
+                              border: activeFulfillmentMode === 'entrega' ? '2px solid #FF921C' : '1px solid #e2e8f0',
+                              background: activeFulfillmentMode === 'entrega' ? '#fff7ed' : '#ffffff',
+                            }}
+                          >
+                            <div style={{ fontWeight: 800, fontSize: '0.9rem', color: activeFulfillmentMode === 'entrega' ? '#c2410c' : '#0f172a' }}>Entrega no Endereço</div>
+                            <div style={{ fontSize: '0.74rem', color: '#64748b', marginTop: '2px' }}>Distância real calculada por CEP</div>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setFulfillmentType('retirada')}
+                            style={{
+                              padding: '0.85rem 0.9rem', borderRadius: '12px', textAlign: 'left', cursor: 'pointer',
+                              border: activeFulfillmentMode === 'retirada' ? '2px solid #16a34a' : '1px solid #e2e8f0',
+                              background: activeFulfillmentMode === 'retirada' ? '#f0fdf4' : '#ffffff',
+                            }}
+                          >
+                            <div style={{ fontWeight: 800, fontSize: '0.9rem', color: activeFulfillmentMode === 'retirada' ? '#15803d' : '#0f172a' }}>Retirar na Loja</div>
+                            <div style={{ fontSize: '0.74rem', color: '#15803d', fontWeight: 700, marginTop: '2px' }}>Grátis · No balcão</div>
+                          </button>
+                        </div>
+                      )}
+
+                      {activeFulfillmentMode === 'entrega' ? (
+                        <div style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: '12px', padding: '0.95rem 1rem' }}>
+                          {customerInfo?.address && (
+                            <div style={{ marginBottom: '0.75rem', padding: '0.6rem 0.75rem', background: '#ffffff', border: '1px solid #e2e8f0', borderRadius: '9px', fontSize: '0.8rem', color: '#334155' }}>
+                              <div style={{ fontSize: '0.72rem', fontWeight: 700, color: '#64748b', textTransform: 'uppercase' }}>Endereço salvo no seu cadastro</div>
+                              <div style={{ fontWeight: 600, marginTop: '2px' }}>
+                                {[customerInfo.address, customerInfo.neighborhood, customerInfo.city && customerInfo.state ? `${customerInfo.city} - ${customerInfo.state}` : customerInfo.city, customerInfo.zip ? `CEP ${customerInfo.zip}` : ''].filter(Boolean).join(', ')}
+                              </div>
+                            </div>
+                          )}
+                          <div style={{ fontSize: '0.8rem', fontWeight: 700, color: '#334155', marginBottom: '0.45rem' }}>
+                            Informe ou confirme o CEP de entrega para traçar a distância real:
+                          </div>
+                          <div style={{ display: 'flex', gap: '0.5rem' }}>
+                            <input
+                              type="text"
+                              placeholder="Digite seu CEP (ex: 64000-000)"
+                              value={shippingZipInput || customerInfo?.zip || ''}
+                              onChange={(e) => setShippingZipInput(e.target.value)}
+                              maxLength={9}
+                              style={{ flex: 1, padding: '0.62rem 0.85rem', borderRadius: '9px', border: '1px solid #cbd5e1', fontSize: '0.9rem', background: '#fff' }}
+                            />
+                            <button
+                              type="button"
+                              className="btn-primary"
+                              disabled={shippingCalcState.loading}
+                              onClick={() => handleCalculateShipping(shippingZipInput || customerInfo?.zip || '', cartSubtotal, allItemsFreeShipping)}
+                              style={{ padding: '0.62rem 1.15rem', borderRadius: '9px', fontSize: '0.84rem', fontWeight: 700 }}
+                            >
+                              {shippingCalcState.loading ? 'Calculando...' : 'Calcular Frete'}
+                            </button>
+                          </div>
+                          {shippingCalcState.error && (
+                            <div style={{ marginTop: '0.5rem', fontSize: '0.78rem', color: '#dc2626', fontWeight: 600 }}>{shippingCalcState.error}</div>
+                          )}
+                          {renderShippingResultBox(shippingCalcState.result)}
+                        </div>
+                      ) : (
+                        <div style={{ background: '#f0fdf4', border: '1px solid #bbf7d0', borderRadius: '12px', padding: '0.95rem 1rem', fontSize: '0.82rem', color: '#166534' }}>
+                          <div style={{ fontWeight: 800, marginBottom: '0.4rem' }}>
+                            {!canDeliverStore ? 'Retirada Presencial no Balcão (Grátis)' : 'Retirada Gratuita na Loja'}
+                          </div>
+                          {unitsForCart.length > 0 && (
+                            <div style={{ marginBottom: '0.55rem' }}>
+                              <label style={{ display: 'block', fontSize: '0.75rem', fontWeight: 700, marginBottom: '0.25rem' }}>Unidade para retirada:</label>
+                              <select
+                                value={selectedPickupUnit || unitsForCart[0]?.name || ''}
+                                onChange={(e) => setSelectedPickupUnit(e.target.value)}
+                                style={{ width: '100%', padding: '0.55rem 0.7rem', borderRadius: '8px', border: '1px solid #86efac', background: '#ffffff', fontSize: '0.84rem' }}
+                              >
+                                {unitsForCart.map((u, idx) => (
+                                  <option key={idx} value={u.name}>{u.name}{u.address ? ` — ${u.address}` : ''}</option>
+                                ))}
+                              </select>
+                            </div>
+                          )}
+                          <div style={{ lineHeight: 1.45 }}>
+                            {activeStoreCompany?.pickupInstructions || 'Finalize seu pedido online e retire diretamente no balcão apresentando o número do pedido.'}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* COLUNA DIREITA (FIXA NO DESKTOP): Cupom + Pagamento + Resumo + Finalizar */}
+                  <div className="ml-cart-summary-col">
                     {/* Cupom de Desconto */}
-                    <div className="loja-cart-section-card">
-                      <div style={{ fontWeight: 700, fontSize: '0.86rem', color: '#0f172a', marginBottom: '0.6rem', display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
+                    <div className="ml-cart-panel">
+                      <div style={{ fontWeight: 700, fontSize: '0.88rem', color: '#0f172a', marginBottom: '0.6rem', display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
                         <Ticket size={16} color="#FF921C" /> Cupom de Desconto
                       </div>
-                      <div style={{ display: 'flex', gap: '0.5rem' }}>
+                      <div style={{ display: 'flex', gap: '0.45rem' }}>
                         <input
                           type="text"
-                          placeholder="Digite o código do cupom"
+                          placeholder="Código do cupom"
                           value={couponInput}
                           onChange={e => setCouponInput(e.target.value.toUpperCase())}
-                          style={{ flex: 1, padding: '0.65rem 0.8rem', borderRadius: '10px', border: '1px solid #cbd5e1', background: '#f8fafc', fontSize: '0.9rem' }}
+                          style={{ flex: 1, minWidth: 0, padding: '0.6rem 0.75rem', borderRadius: '9px', border: '1px solid #cbd5e1', background: '#f8fafc', fontSize: '0.86rem' }}
                           disabled={!!appliedCoupon}
                         />
                         {!appliedCoupon ? (
                           <button
                             type="button"
                             className="btn-secondary"
-                            style={{ borderRadius: '10px', padding: '0.65rem 1rem', fontWeight: 700 }}
+                            style={{ borderRadius: '9px', padding: '0.6rem 0.9rem', fontWeight: 700, fontSize: '0.82rem' }}
                             onClick={() => {
                               const validCoupon = coupons.find(c => {
                                 if (c.code !== couponInput) return false;
@@ -4975,7 +5179,7 @@ function App() {
                               });
                               if (validCoupon) {
                                 if (validCoupon.minPurchaseValue && cartSubtotal < validCoupon.minPurchaseValue) {
-                                  alert(`Este cupom exige um valor mínimo de compra de R$ ${validCoupon.minPurchaseValue.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}.`);
+                                  alert(`Este cupom exige compra mínima de R$ ${validCoupon.minPurchaseValue.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}.`);
                                 } else {
                                   setAppliedCoupon(validCoupon);
                                 }
@@ -4990,263 +5194,79 @@ function App() {
                           <button
                             type="button"
                             className="btn-secondary"
-                            style={{ color: 'var(--danger)', borderRadius: '10px', padding: '0.65rem 1rem', fontWeight: 700 }}
+                            style={{ color: 'var(--danger)', borderRadius: '9px', padding: '0.6rem 0.9rem', fontWeight: 700, fontSize: '0.82rem' }}
                             onClick={() => { setAppliedCoupon(null); setCouponInput(''); }}
                           >
                             Remover
                           </button>
                         )}
                       </div>
-
                       {!appliedCoupon && availableCoupons.length > 0 && (
-                        <div style={{ marginTop: '0.75rem' }}>
-                          <div style={{ fontSize: '0.75rem', color: '#64748b', marginBottom: '0.4rem' }}>Cupons disponíveis para você:</div>
-                          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.45rem' }}>
-                            {availableCoupons.map(c => (
-                              <button
-                                key={c.id}
-                                type="button"
-                                style={{ background: '#fff7ed', color: '#c2410c', border: '1px solid rgba(255, 146, 28, 0.35)', padding: '0.35rem 0.65rem', borderRadius: '8px', fontSize: '0.78rem', fontWeight: 700, cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: '0.3rem' }}
-                                onClick={() => {
-                                  setCouponInput(c.code);
-                                  setAppliedCoupon(c);
-                                }}
-                              >
-                                <Ticket size={13} /> {c.code} ({c.discount}% OFF)
-                              </button>
-                            ))}
-                          </div>
+                        <div style={{ marginTop: '0.65rem', display: 'flex', flexWrap: 'wrap', gap: '0.4rem' }}>
+                          {availableCoupons.map(c => (
+                            <button
+                              key={c.id}
+                              type="button"
+                              style={{ background: '#fff7ed', color: '#c2410c', border: '1px solid rgba(255, 146, 28, 0.35)', padding: '0.3rem 0.6rem', borderRadius: '8px', fontSize: '0.75rem', fontWeight: 700, cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: '0.3rem' }}
+                              onClick={() => { setCouponInput(c.code); setAppliedCoupon(c); }}
+                            >
+                              <Ticket size={12} /> {c.code} ({c.discount}% OFF)
+                            </button>
+                          ))}
                         </div>
                       )}
                     </div>
 
-                    {/* Agendamento de Serviço (quando há produto acompanhado de serviço no carrinho) */}
-                    {hasServiceInCart && (
-                      <div className="loja-cart-section-card" style={{ background: '#eff6ff', border: '1px solid #93c5fd' }}>
-                        <div style={{ fontWeight: 800, fontSize: '0.88rem', color: '#1e3a8a', marginBottom: '0.35rem' }}>
-                          Agendamento de Serviço e Ordem de Serviço
-                        </div>
-                        <div style={{ fontSize: '0.75rem', color: '#1e40af', marginBottom: '0.65rem', lineHeight: 1.4 }}>
-                          {requiresOnSpotSchedule
-                            ? 'Este pedido acompanha serviço técnico. Escolha data e horário abaixo: o pagamento será feito na hora do atendimento e sua Ordem de Serviço será aberta automaticamente.'
-                            : 'Informe a data e horário desejados para agendar o serviço incluído no seu pedido.'}
-                        </div>
-                        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.55rem', marginBottom: '0.55rem' }}>
-                          <div>
-                            <label style={{ display: 'block', fontSize: '0.72rem', fontWeight: 700, color: '#1e3a8a', marginBottom: '0.2rem' }}>Data preferencial</label>
-                            <input
-                              type="date"
-                              value={serviceScheduleDate}
-                              min={new Date().toISOString().slice(0, 10)}
-                              onChange={e => setServiceScheduleDate(e.target.value)}
-                              style={{ width: '100%', padding: '0.5rem 0.6rem', borderRadius: '8px', border: '1px solid #93c5fd', background: '#ffffff', fontSize: '0.82rem', boxSizing: 'border-box' }}
-                            />
-                          </div>
-                          <div>
-                            <label style={{ display: 'block', fontSize: '0.72rem', fontWeight: 700, color: '#1e3a8a', marginBottom: '0.2rem' }}>Horário</label>
-                            <input
-                              type="time"
-                              value={serviceScheduleTime}
-                              onChange={e => setServiceScheduleTime(e.target.value)}
-                              style={{ width: '100%', padding: '0.5rem 0.6rem', borderRadius: '8px', border: '1px solid #93c5fd', background: '#ffffff', fontSize: '0.82rem', boxSizing: 'border-box' }}
-                            />
-                          </div>
-                        </div>
-                        <input
-                          type="text"
-                          placeholder="Observação ou ponto de referência (opcional)"
-                          value={serviceScheduleNotes}
-                          onChange={e => setServiceScheduleNotes(e.target.value)}
-                          style={{ width: '100%', padding: '0.5rem 0.65rem', borderRadius: '8px', border: '1px solid #93c5fd', background: '#ffffff', fontSize: '0.8rem', boxSizing: 'border-box' }}
-                        />
-                      </div>
-                    )}
-
-                    {/* Forma de Recebimento: Entrega (com Calculadora CEP/km) ou Retirada na Loja */}
-                    {(() => {
-                      const canDeliver = canDeliverStore;
-                      const canPickup = canPickupStore;
-                      const activeMode = activeFulfillmentMode;
-                      const units = Array.isArray(activeStoreCompany?.serviceUnits) ? activeStoreCompany.serviceUnits : [];
-                      return (
-                        <div className="loja-cart-section-card">
-                          <div style={{ fontWeight: 700, fontSize: '0.86rem', color: '#0f172a', marginBottom: '0.6rem', display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
-                            <MapPin size={16} color="#FF921C" /> Como deseja receber seu pedido?
-                          </div>
-                          {canDeliver && canPickup ? (
-                            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.6rem', marginBottom: '0.65rem' }}>
-                              <button
-                                type="button"
-                                onClick={() => setFulfillmentType('entrega')}
-                                style={{
-                                  padding: '0.7rem 0.65rem', borderRadius: '11px', textAlign: 'left', cursor: 'pointer',
-                                  border: activeMode === 'entrega' ? '2px solid #FF921C' : '1px solid #e2e8f0',
-                                  background: activeMode === 'entrega' ? '#fff7ed' : '#ffffff',
-                                }}
-                              >
-                                <div style={{ fontWeight: 800, fontSize: '0.84rem', color: activeMode === 'entrega' ? '#c2410c' : '#0f172a' }}>Entrega no Endereço</div>
-                                <div style={{ fontSize: '0.71rem', color: '#64748b', marginTop: '2px' }}>Cálculo por CEP / km</div>
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => setFulfillmentType('retirada')}
-                                style={{
-                                  padding: '0.7rem 0.65rem', borderRadius: '11px', textAlign: 'left', cursor: 'pointer',
-                                  border: activeMode === 'retirada' ? '2px solid #16a34a' : '1px solid #e2e8f0',
-                                  background: activeMode === 'retirada' ? '#f0fdf4' : '#ffffff',
-                                }}
-                              >
-                                <div style={{ fontWeight: 800, fontSize: '0.84rem', color: activeMode === 'retirada' ? '#15803d' : '#0f172a' }}>Retirar na Loja</div>
-                                <div style={{ fontSize: '0.71rem', color: '#15803d', fontWeight: 700, marginTop: '2px' }}>Grátis · No balcão</div>
-                              </button>
-                            </div>
-                          ) : null}
-
-                          {activeMode === 'entrega' && (
-                            <div style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: '10px', padding: '0.75rem 0.85rem' }}>
-                              <div style={{ fontSize: '0.76rem', fontWeight: 700, color: '#334155', marginBottom: '0.4rem' }}>
-                                Calcule o frete pela distância do seu CEP:
-                              </div>
-                              <div style={{ display: 'flex', gap: '0.45rem' }}>
-                                <input
-                                  type="text"
-                                  placeholder="Digite seu CEP (ex: 64000-000)"
-                                  value={shippingZipInput || customerInfo?.zip || ''}
-                                  onChange={(e) => setShippingZipInput(e.target.value)}
-                                  maxLength={9}
-                                  style={{ flex: 1, padding: '0.5rem 0.7rem', borderRadius: '8px', border: '1px solid #cbd5e1', fontSize: '0.84rem', background: '#fff' }}
-                                />
-                                <button
-                                  type="button"
-                                  className="btn-secondary"
-                                  disabled={shippingCalcState.loading}
-                                  onClick={() => handleCalculateShipping(shippingZipInput || customerInfo?.zip || '', cartSubtotal, allItemsFreeShipping)}
-                                  style={{ padding: '0.5rem 0.85rem', borderRadius: '8px', fontSize: '0.8rem', fontWeight: 700 }}
-                                >
-                                  {shippingCalcState.loading ? '...' : 'Calcular'}
-                                </button>
-                              </div>
-                              {shippingCalcState.error && (
-                                <div style={{ marginTop: '0.45rem', fontSize: '0.76rem', color: '#dc2626', fontWeight: 600 }}>{shippingCalcState.error}</div>
-                              )}
-                              {shippingCalcState.result && (
-                                <div style={{
-                                  marginTop: '0.5rem', padding: '0.55rem 0.7rem', borderRadius: '8px', fontSize: '0.78rem', lineHeight: 1.4,
-                                  background: shippingCalcState.result.withinRadius ? '#f0fdf4' : '#fffbeb',
-                                  border: shippingCalcState.result.withinRadius ? '1px solid #bbf7d0' : '1px solid #fde68a',
-                                  color: shippingCalcState.result.withinRadius ? '#166534' : '#92400e',
-                                }}>
-                                  <strong>{shippingCalcState.result.message}</strong>
-                                  {shippingCalcState.result.estimatedText && (
-                                    <div style={{ marginTop: '2px', fontSize: '0.73rem' }}>{shippingCalcState.result.estimatedText}</div>
-                                  )}
-                                </div>
-                              )}
-                            </div>
-                          )}
-
-                          {activeMode === 'retirada' && (
-                            <div style={{ background: '#f0fdf4', border: '1px solid #bbf7d0', borderRadius: '10px', padding: '0.75rem 0.85rem', fontSize: '0.78rem', color: '#166534' }}>
-                              <div style={{ fontWeight: 800, marginBottom: '0.35rem' }}>
-                                {!canDeliver ? 'Retirada Presencial no Balcão (Grátis)' : 'Retirada Gratuita na Loja'}
-                              </div>
-                              {units.length > 0 && (
-                                <div style={{ marginBottom: '0.45rem' }}>
-                                  <label style={{ display: 'block', fontSize: '0.72rem', fontWeight: 700, marginBottom: '0.2rem' }}>Unidade para retirada:</label>
-                                  <select
-                                    value={selectedPickupUnit || units[0]?.name || ''}
-                                    onChange={(e) => setSelectedPickupUnit(e.target.value)}
-                                    style={{ width: '100%', padding: '0.48rem 0.6rem', borderRadius: '8px', border: '1px solid #86efac', background: '#ffffff', fontSize: '0.8rem' }}
-                                  >
-                                    {units.map((u, idx) => (
-                                      <option key={idx} value={u.name}>{u.name}{u.address ? ` — ${u.address}` : ''}</option>
-                                    ))}
-                                  </select>
-                                </div>
-                              )}
-                              <div style={{ lineHeight: 1.4 }}>
-                                {activeStoreCompany?.pickupInstructions || 'Finalize seu pedido online e retire diretamente no balcão apresentando o número do pedido.'}
-                              </div>
-                            </div>
-                          )}
-                        </div>
-                      );
-                    })()}
-
                     {/* Forma de Pagamento */}
-                    <div className="loja-cart-section-card">
+                    <div className="ml-cart-panel">
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '0.65rem', gap: '0.5rem' }}>
-                        <div style={{ fontWeight: 700, fontSize: '0.86rem', color: '#0f172a', display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
+                        <div style={{ fontWeight: 700, fontSize: '0.88rem', color: '#0f172a', display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
                           <CreditCard size={16} color="#FF921C" /> Forma de Pagamento
                         </div>
                         <span style={{ fontSize: '0.68rem', fontWeight: 700, background: '#ecfdf5', color: '#047857', padding: '0.18rem 0.5rem', borderRadius: '999px' }}>
-                          {requiresOnSpotSchedule ? 'Pagamento na Hora' : 'Ambiente Protegido'}
+                          Ambiente Protegido
                         </span>
                       </div>
-                      {requiresOnSpotSchedule ? (
-                        <div style={{ padding: '0.85rem 0.9rem', borderRadius: '12px', border: '2px solid #2563eb', background: '#eff6ff', color: '#1e3a8a' }}>
-                          <div style={{ fontWeight: 800, fontSize: '0.88rem' }}>Pagamento na Hora do Atendimento</div>
-                          <div style={{ fontSize: '0.75rem', color: '#1e40af', marginTop: '0.2rem', lineHeight: 1.4 }}>
-                            Sem cobrança online antecipada. Ao confirmar, sua <strong>Ordem de Serviço</strong> é aberta imediatamente para a data agendada e o pagamento é feito diretamente na execução do serviço.
-                          </div>
-                        </div>
-                      ) : (
-                        <>
-                          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.6rem' }}>
-                            <button
-                              type="button"
-                              onClick={() => setCheckoutMethod('PIX')}
-                              style={{
-                                padding: '0.8rem 0.7rem',
-                                borderRadius: '12px',
-                                border: checkoutMethod === 'PIX' ? '2px solid #FF921C' : '1px solid #e2e8f0',
-                                background: checkoutMethod === 'PIX' ? '#fff7ed' : '#ffffff',
-                                color: '#0f172a',
-                                textAlign: 'left',
-                                cursor: 'pointer'
-                              }}
-                            >
-                              <div style={{ fontWeight: 800, fontSize: '0.88rem', color: checkoutMethod === 'PIX' ? '#c2410c' : '#0f172a' }}>PIX</div>
-                              <div style={{ fontSize: '0.72rem', color: '#64748b', marginTop: '2px' }}>Aprovação na hora</div>
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setCheckoutMethod('Cartão de Crédito')}
-                              style={{
-                                padding: '0.8rem 0.7rem',
-                                borderRadius: '12px',
-                                border: checkoutMethod === 'Cartão de Crédito' ? '2px solid #FF921C' : '1px solid #e2e8f0',
-                                background: checkoutMethod === 'Cartão de Crédito' ? '#fff7ed' : '#ffffff',
-                                color: '#0f172a',
-                                textAlign: 'left',
-                                cursor: 'pointer'
-                              }}
-                            >
-                              <div style={{ fontWeight: 800, fontSize: '0.88rem', color: checkoutMethod === 'Cartão de Crédito' ? '#c2410c' : '#0f172a' }}>Cartão</div>
-                              <div style={{ fontSize: '0.72rem', color: '#64748b', marginTop: '2px' }}>Crédito em até 12x</div>
-                            </button>
-                          </div>
-                          <div style={{ fontSize: '0.74rem', color: '#64748b', marginTop: '0.6rem', lineHeight: 1.4 }}>
-                            {checkoutMethod === 'PIX'
-                              ? 'O QR Code e o código Copia e Cola aparecem na hora aqui na tela, com aprovação automática.'
-                              : 'Pagamento seguro em até 12x direto na tela, com dados protegidos por criptografia.'}
-                          </div>
-                        </>
-                      )}
+                      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.6rem' }}>
+                        <button
+                          type="button"
+                          onClick={() => setCheckoutMethod('PIX')}
+                          style={{
+                            padding: '0.75rem 0.65rem', borderRadius: '11px', textAlign: 'left', cursor: 'pointer',
+                            border: checkoutMethod === 'PIX' ? '2px solid #FF921C' : '1px solid #e2e8f0',
+                            background: checkoutMethod === 'PIX' ? '#fff7ed' : '#ffffff',
+                          }}
+                        >
+                          <div style={{ fontWeight: 800, fontSize: '0.88rem', color: checkoutMethod === 'PIX' ? '#c2410c' : '#0f172a' }}>PIX</div>
+                          <div style={{ fontSize: '0.71rem', color: '#64748b', marginTop: '2px' }}>Aprovação na hora</div>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setCheckoutMethod('Cartão de Crédito')}
+                          style={{
+                            padding: '0.75rem 0.65rem', borderRadius: '11px', textAlign: 'left', cursor: 'pointer',
+                            border: checkoutMethod === 'Cartão de Crédito' ? '2px solid #FF921C' : '1px solid #e2e8f0',
+                            background: checkoutMethod === 'Cartão de Crédito' ? '#fff7ed' : '#ffffff',
+                          }}
+                        >
+                          <div style={{ fontWeight: 800, fontSize: '0.88rem', color: checkoutMethod === 'Cartão de Crédito' ? '#c2410c' : '#0f172a' }}>Cartão</div>
+                          <div style={{ fontSize: '0.71rem', color: '#64748b', marginTop: '2px' }}>Crédito em até 12x</div>
+                        </button>
+                      </div>
+                      <div style={{ fontSize: '0.74rem', color: '#64748b', marginTop: '0.55rem', lineHeight: 1.4 }}>
+                        {checkoutMethod === 'PIX'
+                          ? 'QR Code e Copia e Cola gerados instantaneamente na tela.'
+                          : 'Pagamento seguro em até 12x com dados criptografados.'}
+                      </div>
                     </div>
 
-                    {/* Resumo de Valores */}
-                    <div className="loja-cart-section-card">
+                    {/* Resumo do Pedido + Botão Finalizar */}
+                    <div className="ml-cart-panel">
+                      <div style={{ fontWeight: 800, fontSize: '0.94rem', color: '#0f172a', marginBottom: '0.75rem' }}>Resumo do Pedido</div>
                       <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '0.45rem', fontSize: '0.88rem', color: '#475569' }}>
                         <span>Produtos ({cartTotalUnits})</span>
                         <span>R$ {cartSubtotal.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span>
                       </div>
-                      {cartServiceExtras > 0 && (
-                        <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '0.45rem', fontSize: '0.88rem', color: '#1d4ed8', fontWeight: 600 }}>
-                          <span>Serviço técnico agendado</span>
-                          <span>+ R$ {cartServiceExtras.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span>
-                        </div>
-                      )}
                       {activeFulfillmentMode === 'retirada' ? (
                         <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '0.45rem', fontSize: '0.88rem', color: '#15803d', fontWeight: 600 }}>
                           <span>Retirada na Loja</span>
@@ -5257,58 +5277,35 @@ function App() {
                           <span>Frete ({shippingCalcState.result.distanceKm} km)</span>
                           <span>{shippingCostApplied === 0 ? 'Grátis' : `+ R$ ${shippingCostApplied.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`}</span>
                         </div>
-                      ) : null}
+                      ) : (
+                        <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '0.45rem', fontSize: '0.82rem', color: '#b45309' }}>
+                          <span>Frete</span>
+                          <span>Calcule pelo CEP ao lado</span>
+                        </div>
+                      )}
                       {appliedCoupon && (
                         <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '0.45rem', fontSize: '0.88rem', color: '#059669', fontWeight: 600 }}>
                           <span>Cupom {appliedCoupon.code} ({appliedCoupon.discount}%)</span>
                           <span>- R$ {couponDiscountAmt.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span>
                         </div>
                       )}
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '0.65rem', paddingTop: '0.65rem', borderTop: '1px solid #f1f5f9', fontSize: '1.08rem', fontWeight: 800, color: '#0f172a' }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', margin: '0.75rem 0 1rem', paddingTop: '0.75rem', borderTop: '1px solid #e2e8f0', fontSize: '1.15rem', fontWeight: 800, color: '#0f172a' }}>
                         <span>Total</span>
                         <span style={{ color: '#FF921C' }}>
                           R$ {cartFinalTotal.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                         </span>
                       </div>
+                      <button
+                        type="button"
+                        className="btn-primary"
+                        onClick={() => startProtectedCheckout(checkoutMethod === 'Cartão de Crédito' ? 'CARD' : 'PIX')}
+                        disabled={cart.length === 0 || isPixLoading || isCardLoading}
+                        style={{ width: '100%', padding: '0.9rem', borderRadius: '12px', fontSize: '0.98rem', fontWeight: 800 }}
+                      >
+                        {isPixLoading ? 'Gerando PIX...' : `Finalizar Pedido (${checkoutMethod})`}
+                      </button>
                     </div>
-                  </>
-                )}
-              </div>
-
-              {/* Rodapé fixo com Botão Finalizar */}
-              {cart.length > 0 && (
-                <div className="loja-cart-footer">
-                  <div style={{ display: 'flex', flexDirection: 'column' }}>
-                    <span style={{ fontSize: '0.72rem', color: '#64748b', fontWeight: 600 }}>
-                      Total ({requiresOnSpotSchedule ? 'Pagar na Hora' : checkoutMethod})
-                    </span>
-                    <span style={{ fontSize: '1.12rem', fontWeight: 800, color: '#0f172a' }}>
-                      R$ {cartFinalTotal.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                    </span>
                   </div>
-                  <button
-                    type="button"
-                    className="btn-primary"
-                    onClick={() => {
-                      if (requiresOnSpotSchedule) {
-                        if (!serviceScheduleDate) {
-                          alert('Escolha uma data para agendar o serviço antes de confirmar.');
-                          return;
-                        }
-                        startProtectedCheckout('SCHEDULE');
-                      } else {
-                        startProtectedCheckout(checkoutMethod === 'Cartão de Crédito' ? 'CARD' : 'PIX');
-                      }
-                    }}
-                    disabled={cart.length === 0 || isPixLoading || isCardLoading || isSchedulingService}
-                    style={{ padding: '0.85rem 1.35rem', borderRadius: '12px', fontSize: '0.94rem', fontWeight: 700, display: 'inline-flex', alignItems: 'center', gap: '0.5rem' }}
-                  >
-                    {isSchedulingService
-                      ? 'Agendando OS...'
-                      : isPixLoading
-                        ? 'Gerando PIX...'
-                        : (requiresOnSpotSchedule ? 'Confirmar Agendamento' : 'Finalizar Pedido')}
-                  </button>
                 </div>
               )}
             </div>
@@ -6608,17 +6605,7 @@ function App() {
                           {shippingCalcState.error && (
                             <div style={{ marginTop: '0.4rem', fontSize: '0.75rem', color: '#dc2626' }}>{shippingCalcState.error}</div>
                           )}
-                          {shippingCalcState.result && (
-                            <div style={{
-                              marginTop: '0.45rem', padding: '0.5rem 0.65rem', borderRadius: '8px', fontSize: '0.76rem', lineHeight: 1.4,
-                              background: shippingCalcState.result.withinRadius ? '#f0fdf4' : '#fffbeb',
-                              color: shippingCalcState.result.withinRadius ? '#166534' : '#92400e',
-                              border: shippingCalcState.result.withinRadius ? '1px solid #bbf7d0' : '1px solid #fde68a',
-                            }}>
-                              <strong>{shippingCalcState.result.message}</strong>
-                              {shippingCalcState.result.estimatedText && <div>{shippingCalcState.result.estimatedText}</div>}
-                            </div>
-                          )}
+                          {renderShippingResultBox(shippingCalcState.result)}
                         </div>
                       )}
                     </div>

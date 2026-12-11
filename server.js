@@ -2141,8 +2141,41 @@ app.post('/api/shipping/calculate', async (req, res) => {
       return res.status(404).json({ ok: false, error: 'CEP de destino não encontrado. Confira os 8 dígitos.' });
     }
 
+    const formatCepMask = (d) => (d && d.length === 8 ? `${d.slice(0, 5)}-${d.slice(5)}` : d);
+    const formatAddrLabel = (infoObj, fallbackCep) => {
+      if (!infoObj) return `CEP ${formatCepMask(fallbackCep)}`;
+      const parts = [infoObj.street, infoObj.neighborhood, infoObj.city && infoObj.state ? `${infoObj.city} - ${infoObj.state}` : (infoObj.city || '')].filter(Boolean);
+      return `${parts.join(', ')} (CEP ${formatCepMask(infoObj.cep || fallbackCep)})`;
+    };
+
+    const originLabel = formatAddrLabel(originInfo, storeCfg.storeZip);
+    const destLabel = formatAddrLabel(destInfo, destDigits);
+    const originQuery = originInfo
+      ? [originInfo.street, originInfo.neighborhood, originInfo.city, originInfo.state, formatCepMask(originInfo.cep), 'Brasil'].filter(Boolean).join(', ')
+      : `${formatCepMask(storeCfg.storeZip)}, Brasil`;
+    const destQuery = [destInfo.street, destInfo.neighborhood, destInfo.city, destInfo.state, formatCepMask(destDigits), 'Brasil'].filter(Boolean).join(', ');
+    const googleMapsRouteUrl = `https://www.google.com/maps/dir/?api=1&origin=${encodeURIComponent(originQuery)}&destination=${encodeURIComponent(destQuery)}&travelmode=driving`;
+
+    const originAddress = {
+      cep: formatCepMask(storeCfg.storeZip),
+      street: originInfo?.street || '',
+      neighborhood: originInfo?.neighborhood || '',
+      city: originInfo?.city || '',
+      state: originInfo?.state || '',
+      label: originLabel,
+    };
+    const destinationAddress = {
+      cep: formatCepMask(destDigits),
+      street: destInfo.street || '',
+      neighborhood: destInfo.neighborhood || '',
+      city: destInfo.city || '',
+      state: destInfo.state || '',
+      label: destLabel,
+    };
+
     let distanceKm = null;
-    if (originInfo?.lat !== null && originInfo?.lon !== null && destInfo.lat !== null && destInfo.lon !== null) {
+    const accurateCoords = Boolean(originInfo?.lat !== null && originInfo?.lon !== null && destInfo.lat !== null && destInfo.lon !== null);
+    if (accurateCoords) {
       distanceKm = destDigits === storeCfg.storeZip ? 0.5 : haversineRoadKm(originInfo.lat, originInfo.lon, destInfo.lat, destInfo.lon);
     }
 
@@ -2155,9 +2188,13 @@ app.post('/api/shipping/calculate', async (req, res) => {
         ok: true,
         withinRadius: false,
         distanceKm,
+        accurateCoords,
         maxKm: storeCfg.shippingMaxKm,
         shippingCost: null,
-        destination: `${destInfo.neighborhood ? `${destInfo.neighborhood}, ` : ''}${destInfo.city} - ${destInfo.state}`,
+        originAddress,
+        destinationAddress,
+        googleMapsRouteUrl,
+        destination: destLabel,
         message: `Distância estimada de ${distanceKm} km (acima do raio de ${storeCfg.shippingMaxKm} km da loja). Você pode optar por Retirada na Loja (Grátis) ou combinar o envio pelo chat.`,
       });
     }
@@ -2170,13 +2207,17 @@ app.post('/api/shipping/calculate', async (req, res) => {
       ok: true,
       withinRadius: true,
       distanceKm: effectiveKm,
+      accurateCoords,
       maxKm: storeCfg.shippingMaxKm,
       shippingCost: finalCost,
       freeShippingApplied: qualifiesFree,
-      destination: `${destInfo.neighborhood ? `${destInfo.neighborhood}, ` : ''}${destInfo.city} - ${destInfo.state}`,
+      originAddress,
+      destinationAddress,
+      googleMapsRouteUrl,
+      destination: destLabel,
       estimatedText: effectiveKm <= 10 ? 'Entrega rápida (mesmo dia ou 1 dia útil)' : 'Entrega em 1 a 2 dias úteis',
       message: qualifiesFree
-        ? `Frete Grátis para ${destInfo.neighborhood ? `${destInfo.neighborhood}, ` : ''}${destInfo.city} (${effectiveKm} km)`
+        ? `Frete Grátis (${effectiveKm} km)`
         : `Distância aproximada: ${effectiveKm} km · Frete: R$ ${finalCost.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`,
     });
   } catch (err) {
