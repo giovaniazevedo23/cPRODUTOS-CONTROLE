@@ -1518,6 +1518,109 @@ app.post('/api/email/send', async (req, res) => {
   }
 });
 
+// Consulta autenticada dos chamados do cliente logado (evita bloqueios de regras/UID divergente)
+app.get('/api/store/my-tickets', async (req, res) => {
+  try {
+    if (!firebaseAdminAuth || !firebaseAdminDb) {
+      return res.status(503).json({ ok: false, error: 'Firebase Admin indisponível no servidor.' });
+    }
+    const authHeader = String(req.headers.authorization || '');
+    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    if (!idToken) {
+      return res.status(401).json({ ok: false, error: 'Token de autenticação ausente.' });
+    }
+    let decoded;
+    try {
+      decoded = await firebaseAdminAuth.verifyIdToken(idToken);
+    } catch {
+      return res.status(401).json({ ok: false, error: 'Sessão inválida ou expirada.' });
+    }
+
+    const uid = String(decoded.uid || '').trim();
+    const email = String(decoded.email || '').trim().toLowerCase();
+    const filterCnpjDigits = String(req.query.companyCnpj || '').replace(/\D/g, '');
+    const map = new Map();
+
+    if (uid) {
+      const snapUid = await firebaseAdminDb.collection('support_tickets').where('customerUid', '==', uid).get();
+      snapUid.forEach((docSnap) => map.set(docSnap.id, { id: docSnap.id, ...docSnap.data() }));
+    }
+    if (email) {
+      const snapEmail = await firebaseAdminDb.collection('support_tickets').where('customerEmail', '==', email).get();
+      snapEmail.forEach((docSnap) => map.set(docSnap.id, { id: docSnap.id, ...docSnap.data() }));
+    }
+
+    const tickets = Array.from(map.values())
+      .filter((t) => {
+        if (!filterCnpjDigits) return true;
+        const tDigits = String(t.companyCnpj || '').replace(/\D/g, '');
+        return !tDigits || tDigits === filterCnpjDigits;
+      })
+      .sort((a, b) => new Date(b.updatedAt || b.createdAt || 0) - new Date(a.updatedAt || a.createdAt || 0));
+
+    return res.json({ ok: true, tickets });
+  } catch (err) {
+    console.error('[MY-TICKETS] Erro:', err?.message || err);
+    return res.status(500).json({ ok: false, error: 'Erro ao carregar chamados do cliente.' });
+  }
+});
+
+// Resposta autenticada do cliente dentro de Meus Chamados
+app.post('/api/store/my-tickets/:ticketId/reply', async (req, res) => {
+  try {
+    if (!firebaseAdminAuth || !firebaseAdminDb) {
+      return res.status(503).json({ ok: false, error: 'Firebase Admin indisponível no servidor.' });
+    }
+    const authHeader = String(req.headers.authorization || '');
+    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    if (!idToken) {
+      return res.status(401).json({ ok: false, error: 'Token de autenticação ausente.' });
+    }
+    let decoded;
+    try {
+      decoded = await firebaseAdminAuth.verifyIdToken(idToken);
+    } catch {
+      return res.status(401).json({ ok: false, error: 'Sessão inválida ou expirada.' });
+    }
+
+    const ticketId = String(req.params.ticketId || '').trim();
+    const message = String(req.body?.message || '').trim().slice(0, 3000);
+    const authorName = String(req.body?.authorName || decoded.name || 'Cliente').trim().slice(0, 120);
+    if (!ticketId || !message) {
+      return res.status(400).json({ ok: false, error: 'Chamado e mensagem são obrigatórios.' });
+    }
+
+    const ref = firebaseAdminDb.collection('support_tickets').doc(ticketId);
+    const snap = await ref.get();
+    if (!snap.exists) {
+      return res.status(404).json({ ok: false, error: 'Chamado não encontrado.' });
+    }
+    const data = snap.data() || {};
+    const uid = String(decoded.uid || '').trim();
+    const email = String(decoded.email || '').trim().toLowerCase();
+    const isOwner = (uid && data.customerUid === uid) || (email && String(data.customerEmail || '').trim().toLowerCase() === email);
+    if (!isOwner) {
+      return res.status(403).json({ ok: false, error: 'Você não tem permissão para responder a este chamado.' });
+    }
+
+    const nowIso = new Date().toISOString();
+    const prevReplies = Array.isArray(data.replies) ? data.replies : [];
+    const newReply = { sender: 'cliente', authorName, message, createdAt: nowIso };
+    const nextReplies = [...prevReplies, newReply];
+
+    await ref.update({
+      replies: nextReplies,
+      updatedAt: nowIso,
+      ...(uid && !data.customerUid ? { customerUid: uid } : {}),
+    });
+
+    return res.json({ ok: true, ticket: { id: snap.id, ...data, replies: nextReplies, updatedAt: nowIso } });
+  } catch (err) {
+    console.error('[MY-TICKETS-REPLY] Erro:', err?.message || err);
+    return res.status(500).json({ ok: false, error: 'Erro ao registrar resposta no chamado.' });
+  }
+});
+
 // Notificação oficial de novo chamado de suporte / pedido de cancelamento (encaminha sempre para a LOJA)
 app.post('/api/store/support-notify', async (req, res) => {
   try {

@@ -821,8 +821,9 @@ function App() {
       setMyServiceOrders(merged);
     };
 
-    const currentUidForOs = customerInfo.uid || auth.currentUser?.uid || '';
-    const currentEmailForOs = String(customerInfo.email || auth.currentUser?.email || '').trim().toLowerCase();
+    const currentStoreCnpjDigits = String(customerInfo.cnpj || '').replace(/\D/g, '');
+    const currentUidForOs = authReadyState.uid || auth.currentUser?.uid || customerInfo.uid || '';
+    const currentEmailForOs = String(auth.currentUser?.email || customerInfo.email || '').trim().toLowerCase();
     const unsubOsUid = currentUidForOs
       ? onSnapshot(
           query(collection(db, 'service_orders'), where('customerUid', '==', currentUidForOs)),
@@ -854,7 +855,15 @@ function App() {
         if (currentStoreCnpjDigits && t.companyCnpj && String(t.companyCnpj).replace(/\D/g, '') !== currentStoreCnpjDigits) return;
         map.set(t.id, t);
       });
-      setMySupportTickets(Array.from(map.values()).sort((a, b) => new Date(b.updatedAt || b.createdAt || 0) - new Date(a.updatedAt || a.createdAt || 0)));
+      setMySupportTickets((prev) => {
+        const mergedMap = new Map();
+        // Preserva chamados carregados do servidor caso o listener parcial ainda esteja sincronizando
+        prev.forEach((p) => {
+          if (p?.id && p._fromServer) mergedMap.set(p.id, p);
+        });
+        map.forEach((v, k) => mergedMap.set(k, v));
+        return Array.from(mergedMap.values()).sort((a, b) => new Date(b.updatedAt || b.createdAt || 0) - new Date(a.updatedAt || a.createdAt || 0));
+      });
     };
     const unsubTicketsUid = currentUidForOs
       ? onSnapshot(
@@ -892,6 +901,37 @@ function App() {
 
     return () => { unsubItems(); unsubComp(); unsubDeals(); unsubUsers(); unsubReviews(); unsubProductReviews(); unsubCoupons(); unsubNotifications(); unsubOsUid(); unsubOsEmail(); unsubTicketsUid(); unsubTicketsEmail(); unsubProductQuestions(); };
   }, [customerInfo, authReadyState.resolved, authReadyState.uid]);
+
+  // Busca autenticada de chamados via servidor (garante exibição em Meus Chamados mesmo com cache/regras)
+  const loadMySupportTicketsFromServer = async () => {
+    try {
+      const fbUser = auth.currentUser;
+      if (!fbUser) return;
+      const idToken = await fbUser.getIdToken();
+      const storeCnpjDigits = String(activeStoreCompany?.cnpj || customerInfo?.cnpj || '').replace(/\D/g, '');
+      const qs = storeCnpjDigits ? `?companyCnpj=${encodeURIComponent(storeCnpjDigits)}` : '';
+      const resp = await fetch(`/api/store/my-tickets${qs}`, {
+        headers: { Authorization: `Bearer ${idToken}` },
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (resp.ok && data?.ok && Array.isArray(data.tickets)) {
+        setMySupportTickets((prev) => {
+          const map = new Map();
+          prev.forEach((t) => { if (t?.id) map.set(t.id, t); });
+          data.tickets.forEach((t) => { if (t?.id) map.set(t.id, { ...t, _fromServer: true }); });
+          return Array.from(map.values()).sort((a, b) => new Date(b.updatedAt || b.createdAt || 0) - new Date(a.updatedAt || a.createdAt || 0));
+        });
+      }
+    } catch (err) {
+      console.warn('Aviso ao sincronizar chamados via servidor:', err?.message || err);
+    }
+  };
+
+  useEffect(() => {
+    if (showSupportModal && authReadyState.resolved && auth.currentUser) {
+      loadMySupportTicketsFromServer();
+    }
+  }, [showSupportModal, supportModalTab, authReadyState.resolved, authReadyState.uid]);
 
   // Envio de e-mail transacional anti-spam (prioriza Resend autenticado no servidor, com fallback seguro EmailJS)
   const sendEmailPreferServer = async ({ to, subject, html, replyTo, fromName, companyCnpj }) => {
@@ -7472,9 +7512,9 @@ function App() {
                       dealValue: linkedDeal ? Number(linkedDeal.value || 0) : 0,
                       dealSummary: linkedDeal?.products ? linkedDeal.products.map(p => `${p.quantity}x ${p.name}`).join(', ') : '',
                       dealMpPaymentId: linkedDeal?.mpPaymentId || '',
-                      customerUid: customerInfo?.uid || auth.currentUser?.uid || '',
+                      customerUid: auth.currentUser?.uid || customerInfo?.uid || '',
                       customerName: customerInfo?.name || 'Cliente',
-                      customerEmail: String(customerInfo?.email || auth.currentUser?.email || '').trim().toLowerCase(),
+                      customerEmail: String(auth.currentUser?.email || customerInfo?.email || '').trim().toLowerCase(),
                       customerPhone: customerInfo?.phone || '',
                       message: supportMessage.trim(),
                       attachment: supportAttachment || '',
@@ -7486,6 +7526,7 @@ function App() {
                     };
 
                     const docRef = await addDoc(collection(db, 'support_tickets'), ticketPayload);
+                    setMySupportTickets((prev) => [{ id: docRef.id, ...ticketPayload, _fromServer: true }, ...prev.filter((t) => t.id !== docRef.id)]);
 
                     // Em solicitação de cancelamento vinculada a um pedido, NÃO cancela nem estorna automaticamente:
                     // registra no Chat do Pedido para a loja conversar, verificar e responder antes de qualquer aprovação!
@@ -7741,10 +7782,35 @@ function App() {
                                 setIsReplyingTicket(tk.id);
                                 try {
                                   const nowIso = new Date().toISOString();
-                                  await updateDoc(doc(db, 'support_tickets', tk.id), {
-                                    replies: [...replies, { sender: 'cliente', authorName: customerInfo?.name || 'Cliente', message: msgText, createdAt: nowIso }],
-                                    updatedAt: nowIso,
-                                  });
+                                  const fbUser = auth.currentUser;
+                                  let savedViaServer = false;
+                                  if (fbUser) {
+                                    try {
+                                      const idToken = await fbUser.getIdToken();
+                                      const resp = await fetch(`/api/store/my-tickets/${encodeURIComponent(tk.id)}/reply`, {
+                                        method: 'POST',
+                                        headers: {
+                                          'Content-Type': 'application/json',
+                                          Authorization: `Bearer ${idToken}`,
+                                        },
+                                        body: JSON.stringify({
+                                          message: msgText,
+                                          authorName: customerInfo?.name || 'Cliente',
+                                        }),
+                                      });
+                                      const respJson = await resp.json().catch(() => ({}));
+                                      if (resp.ok && respJson?.ok && respJson?.ticket) {
+                                        savedViaServer = true;
+                                        setMySupportTickets((prev) => prev.map((item) => item.id === tk.id ? { ...respJson.ticket, _fromServer: true } : item));
+                                      }
+                                    } catch {}
+                                  }
+                                  if (!savedViaServer) {
+                                    await updateDoc(doc(db, 'support_tickets', tk.id), {
+                                      replies: [...replies, { sender: 'cliente', authorName: customerInfo?.name || 'Cliente', message: msgText, createdAt: nowIso }],
+                                      updatedAt: nowIso,
+                                    });
+                                  }
                                   setTicketReplyDrafts(prev => ({ ...prev, [tk.id]: '' }));
                                 } catch (rErr) {
                                   alert('Não foi possível enviar sua resposta: ' + (rErr?.message || 'tente novamente.'));
