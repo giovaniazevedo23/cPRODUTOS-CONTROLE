@@ -417,6 +417,10 @@ function App() {
   const [isPostingQuestion, setIsPostingQuestion] = useState(false);
   const [fulfillmentType, setFulfillmentType] = useState('entrega'); // 'entrega' | 'retirada'
   const [selectedPickupUnit, setSelectedPickupUnit] = useState('');
+  const [productViewQty, setProductViewQty] = useState(1);
+  const [shippingZipInput, setShippingZipInput] = useState('');
+  const [shippingCalcState, setShippingCalcState] = useState({ loading: false, result: null, error: '' });
+  const [sendSupportCopyByEmail, setSendSupportCopyByEmail] = useState(true);
   const [showReviewModal, setShowReviewModal] = useState(false);
   const [showSuccessModal, setShowSuccessModal] = useState(false);
   const [showSupportModal, setShowSupportModal] = useState(false);
@@ -941,6 +945,36 @@ function App() {
         source: 'loja-online',
       }),
     }).catch(() => {});
+  };
+
+  // Calculadora real de frete por CEP (distância em km até a loja)
+  const handleCalculateShipping = async (zipOverride = null, subtotalOverride = null, allFreeOverride = false) => {
+    const rawZip = String(zipOverride ?? shippingZipInput ?? customerInfo?.zip ?? '').replace(/\D/g, '');
+    if (rawZip.length !== 8) {
+      setShippingCalcState({ loading: false, result: null, error: 'Digite um CEP válido com 8 números.' });
+      return;
+    }
+    setShippingCalcState({ loading: true, result: null, error: '' });
+    try {
+      const resp = await fetch('/api/shipping/calculate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          companyCnpj: activeStoreCompany?.cnpj || customerInfo?.cnpj || '',
+          destinationZip: rawZip,
+          subtotal: subtotalOverride !== null ? Number(subtotalOverride) : cart.reduce((a, c) => a + (Number(c.price || 0) * c.cartQuantity), 0),
+          allFreeShipping: Boolean(allFreeOverride),
+        }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || !data?.ok) {
+        setShippingCalcState({ loading: false, result: null, error: data?.error || 'Não foi possível calcular o frete.' });
+        return;
+      }
+      setShippingCalcState({ loading: false, result: data, error: '' });
+    } catch {
+      setShippingCalcState({ loading: false, result: null, error: 'Erro de conexão ao consultar CEP.' });
+    }
   };
 
   const clearLocalAccountCaches = () => {
@@ -2586,9 +2620,11 @@ function App() {
     const serviceExtrasTotal = activeCart.reduce((a, c) => a + (c.includesService ? Number(c.servicePrice || 0) * (c.cartQuantity || 1) : 0), 0);
     const maxPriceItem = activeCart.reduce((max, c) => Number(c.price || 0) > max ? Number(c.price || 0) : max, 0);
     const couponDiscountAmt = activeCoup ? (maxPriceItem * activeCoup.discount / 100) : 0;
-    const total = Math.max(0.01, subtotal + serviceExtrasTotal - couponDiscountAmt);
-    const serviceCartItems = activeCart.filter(c => c.includesService);
-    const hasServiceOrder = serviceCartItems.length > 0 || !!override?.isServiceSchedule;
+    const isPickupForTotal = (activeStoreCompany?.allowDelivery === false && activeStoreCompany?.allowPickup !== false) || (activeStoreCompany?.allowPickup !== false && fulfillmentType === 'retirada') || activeCart.some(c => c.allowDelivery === false);
+    const shippingFeeForOrder = isPickupForTotal ? 0 : (shippingCalcState.result?.withinRadius && typeof shippingCalcState.result?.shippingCost === 'number' ? Number(shippingCalcState.result.shippingCost) : 0);
+    const total = Math.max(0.01, Number((subtotal - couponDiscountAmt + shippingFeeForOrder).toFixed(2)));
+    const serviceCartItems = [];
+    const hasServiceOrder = false;
     const dealId = Date.now().toString();
     const osNumber = hasServiceOrder ? `OS-${dealId.slice(-6)}` : '';
     const finalSchedDate = override?.scheduledDate || serviceScheduleDate || '';
@@ -3042,7 +3078,9 @@ function App() {
         const subtotal = cart.reduce((a, c) => a + (c.price * c.cartQuantity), 0);
         const maxPriceItem = cart.reduce((max, c) => c.price > max ? c.price : max, 0);
         const couponDiscountAmt = appliedCoupon ? (maxPriceItem * appliedCoupon.discount / 100) : 0;
-        const total = Math.max(0.01, Number((subtotal - couponDiscountAmt).toFixed(2)));
+        const isPickupForPix = (activeStoreCompany?.allowDelivery === false && activeStoreCompany?.allowPickup !== false) || (activeStoreCompany?.allowPickup !== false && fulfillmentType === 'retirada') || cart.some(c => c.allowDelivery === false);
+        const pixShipFee = isPickupForPix ? 0 : (shippingCalcState.result?.withinRadius && typeof shippingCalcState.result?.shippingCost === 'number' ? Number(shippingCalcState.result.shippingCost) : 0);
+        const total = Math.max(0.01, Number((subtotal - couponDiscountAmt + pixShipFee).toFixed(2)));
 
         const fullName = (activeCust?.name || 'Cliente GESTE').trim();
         const nameParts = fullName.split(/\s+/);
@@ -3221,7 +3259,9 @@ function App() {
       const subtotal = cart.reduce((a, c) => a + (c.price * c.cartQuantity), 0);
       const maxPriceItem = cart.reduce((max, c) => c.price > max ? c.price : max, 0);
       const couponDiscountAmt = appliedCoupon ? (maxPriceItem * appliedCoupon.discount / 100) : 0;
-      const total = subtotal - couponDiscountAmt;
+      const isPickupForCard = (activeStoreCompany?.allowDelivery === false && activeStoreCompany?.allowPickup !== false) || (activeStoreCompany?.allowPickup !== false && fulfillmentType === 'retirada') || cart.some(c => c.allowDelivery === false);
+      const cardShipFee = isPickupForCard ? 0 : (shippingCalcState.result?.withinRadius && typeof shippingCalcState.result?.shippingCost === 'number' ? Number(shippingCalcState.result.shippingCost) : 0);
+      const total = Math.max(0.01, Number((subtotal - couponDiscountAmt + cardShipFee).toFixed(2)));
       const mp = new window.MercadoPago(effectiveMpPublicKey, { locale: 'pt-BR' });
 
       const form = mp.cardForm({
@@ -4115,25 +4155,6 @@ function App() {
                   <Package size={18} style={{ opacity: 0.7 }} /> Meus Pedidos
                 </button>
                 <button 
-                  onClick={() => { setServicesModalTab('lista'); setShowMyServicesModal(true); setIsUserMenuOpen(false); }}
-                  style={{
-                    width: '100%', textAlign: 'left', background: 'transparent', border: 'none',
-                    padding: '0.75rem 1rem', fontSize: '0.9rem', color: '#333', cursor: 'pointer',
-                    display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.75rem'
-                  }}
-                  onMouseOver={(e) => e.currentTarget.style.background = '#f5f5f5'}
-                  onMouseOut={(e) => e.currentTarget.style.background = 'transparent'}
-                >
-                  <span style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
-                    <Wrench size={18} style={{ opacity: 0.7 }} /> Meus Serviços
-                  </span>
-                  {myServiceOrders.filter(o => o.status === 'Agendada' || o.status === 'Em Execução').length > 0 && (
-                    <span style={{ fontSize: '0.7rem', fontWeight: 800, background: '#fff7ed', color: '#c2410c', padding: '1px 7px', borderRadius: '999px' }}>
-                      {myServiceOrders.filter(o => o.status === 'Agendada' || o.status === 'Em Execução').length}
-                    </span>
-                  )}
-                </button>
-                <button 
                   onClick={() => { setShowPaymentModal(true); setIsUserMenuOpen(false); }}
                   style={{
                     width: '100%', textAlign: 'left', background: 'transparent', border: 'none',
@@ -4399,16 +4420,6 @@ function App() {
                 </div>
                 <div className="loja-hub-tile-title">Meus Pedidos</div>
                 <div className="loja-hub-tile-sub">Entregues e notas</div>
-              </button>
-
-              <button type="button" className="loja-hub-tile" onClick={() => { setServicesModalTab('lista'); setShowMyServicesModal(true); }}>
-                <div className="loja-hub-tile-icon">
-                  <Wrench size={22} />
-                </div>
-                <div className="loja-hub-tile-title">Meus Serviços</div>
-                <div className="loja-hub-tile-sub">
-                  {myServiceOrders.length > 0 ? `${myServiceOrders.length} serviço(s)` : 'Agendar e histórico'}
-                </div>
               </button>
 
               <button type="button" className="loja-hub-tile" onClick={() => setShowViewedHistoryModal(true)}>
@@ -4764,16 +4775,25 @@ function App() {
         </div>
       )}
 
-      {/* Carrinho em Tela Cheia Opaca no App/Celular e Modal Limpo no Desktop */}
+      {/* Carrinho em Tela Cheia Opaca no App/Celular e Modal Amplo no Desktop */}
       {isCartOpen && (() => {
         const cartTotalUnits = cart.reduce((a, c) => a + c.cartQuantity, 0);
         const cartSubtotal = cart.reduce((a, c) => a + (Number(c.price || 0) * c.cartQuantity), 0);
-        const cartServiceExtras = cart.reduce((a, c) => a + (c.includesService ? Number(c.servicePrice || 0) * c.cartQuantity : 0), 0);
         const maxPriceItem = cart.reduce((max, c) => Number(c.price || 0) > max ? Number(c.price || 0) : max, 0);
         const couponDiscountAmt = appliedCoupon ? (maxPriceItem * appliedCoupon.discount / 100) : 0;
-        const cartFinalTotal = Math.max(0, cartSubtotal + cartServiceExtras - couponDiscountAmt);
-        const hasServiceInCart = cart.some(c => c.includesService);
-        const requiresOnSpotSchedule = cart.some(c => c.includesService && c.servicePaymentOnSpot !== false);
+        const canDeliverStore = activeStoreCompany?.allowDelivery !== false && cart.every(c => c.allowDelivery !== false);
+        const canPickupStore = activeStoreCompany?.allowPickup !== false && cart.every(c => c.allowPickup !== false);
+        const activeFulfillmentMode = (!canDeliverStore && canPickupStore) ? 'retirada' : (canPickupStore && fulfillmentType === 'retirada' ? 'retirada' : 'entrega');
+        const allItemsFreeShipping = cart.length > 0 && cart.every(c => !!c.freeShipping);
+        const shippingCostApplied = activeFulfillmentMode === 'retirada'
+          ? 0
+          : (shippingCalcState.result?.withinRadius && typeof shippingCalcState.result?.shippingCost === 'number'
+              ? Number(shippingCalcState.result.shippingCost)
+              : 0);
+        const cartFinalTotal = Math.max(0, cartSubtotal - couponDiscountAmt + shippingCostApplied);
+        const hasServiceInCart = false;
+        const requiresOnSpotSchedule = false;
+        const cartServiceExtras = 0;
         const availableCoupons = coupons.filter(c =>
           new Date(c.expireDate) >= new Date() &&
           (!c.usageLimit || (c.usedCount || 0) < c.usageLimit) &&
@@ -5042,11 +5062,11 @@ function App() {
                       </div>
                     )}
 
-                    {/* Forma de Recebimento: Entrega ou Retirada na Loja */}
+                    {/* Forma de Recebimento: Entrega (com Calculadora CEP/km) ou Retirada na Loja */}
                     {(() => {
-                      const canDeliver = activeStoreCompany?.allowDelivery !== false;
-                      const canPickup = activeStoreCompany?.allowPickup !== false;
-                      const activeMode = (!canDeliver && canPickup) ? 'retirada' : (canPickup && fulfillmentType === 'retirada' ? 'retirada' : 'entrega');
+                      const canDeliver = canDeliverStore;
+                      const canPickup = canPickupStore;
+                      const activeMode = activeFulfillmentMode;
                       const units = Array.isArray(activeStoreCompany?.serviceUnits) ? activeStoreCompany.serviceUnits : [];
                       return (
                         <div className="loja-cart-section-card">
@@ -5054,7 +5074,7 @@ function App() {
                             <MapPin size={16} color="#FF921C" /> Como deseja receber seu pedido?
                           </div>
                           {canDeliver && canPickup ? (
-                            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.6rem', marginBottom: activeMode === 'retirada' ? '0.65rem' : 0 }}>
+                            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.6rem', marginBottom: '0.65rem' }}>
                               <button
                                 type="button"
                                 onClick={() => setFulfillmentType('entrega')}
@@ -5064,8 +5084,8 @@ function App() {
                                   background: activeMode === 'entrega' ? '#fff7ed' : '#ffffff',
                                 }}
                               >
-                                <div style={{ fontWeight: 800, fontSize: '0.84rem', color: activeMode === 'entrega' ? '#c2410c' : '#0f172a' }}>Receber em Casa</div>
-                                <div style={{ fontSize: '0.71rem', color: '#64748b', marginTop: '2px' }}>Entrega no endereço</div>
+                                <div style={{ fontWeight: 800, fontSize: '0.84rem', color: activeMode === 'entrega' ? '#c2410c' : '#0f172a' }}>Entrega no Endereço</div>
+                                <div style={{ fontSize: '0.71rem', color: '#64748b', marginTop: '2px' }}>Cálculo por CEP / km</div>
                               </button>
                               <button
                                 type="button"
@@ -5082,14 +5102,57 @@ function App() {
                             </div>
                           ) : null}
 
+                          {activeMode === 'entrega' && (
+                            <div style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: '10px', padding: '0.75rem 0.85rem' }}>
+                              <div style={{ fontSize: '0.76rem', fontWeight: 700, color: '#334155', marginBottom: '0.4rem' }}>
+                                Calcule o frete pela distância do seu CEP:
+                              </div>
+                              <div style={{ display: 'flex', gap: '0.45rem' }}>
+                                <input
+                                  type="text"
+                                  placeholder="Digite seu CEP (ex: 64000-000)"
+                                  value={shippingZipInput || customerInfo?.zip || ''}
+                                  onChange={(e) => setShippingZipInput(e.target.value)}
+                                  maxLength={9}
+                                  style={{ flex: 1, padding: '0.5rem 0.7rem', borderRadius: '8px', border: '1px solid #cbd5e1', fontSize: '0.84rem', background: '#fff' }}
+                                />
+                                <button
+                                  type="button"
+                                  className="btn-secondary"
+                                  disabled={shippingCalcState.loading}
+                                  onClick={() => handleCalculateShipping(shippingZipInput || customerInfo?.zip || '', cartSubtotal, allItemsFreeShipping)}
+                                  style={{ padding: '0.5rem 0.85rem', borderRadius: '8px', fontSize: '0.8rem', fontWeight: 700 }}
+                                >
+                                  {shippingCalcState.loading ? '...' : 'Calcular'}
+                                </button>
+                              </div>
+                              {shippingCalcState.error && (
+                                <div style={{ marginTop: '0.45rem', fontSize: '0.76rem', color: '#dc2626', fontWeight: 600 }}>{shippingCalcState.error}</div>
+                              )}
+                              {shippingCalcState.result && (
+                                <div style={{
+                                  marginTop: '0.5rem', padding: '0.55rem 0.7rem', borderRadius: '8px', fontSize: '0.78rem', lineHeight: 1.4,
+                                  background: shippingCalcState.result.withinRadius ? '#f0fdf4' : '#fffbeb',
+                                  border: shippingCalcState.result.withinRadius ? '1px solid #bbf7d0' : '1px solid #fde68a',
+                                  color: shippingCalcState.result.withinRadius ? '#166534' : '#92400e',
+                                }}>
+                                  <strong>{shippingCalcState.result.message}</strong>
+                                  {shippingCalcState.result.estimatedText && (
+                                    <div style={{ marginTop: '2px', fontSize: '0.73rem' }}>{shippingCalcState.result.estimatedText}</div>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          )}
+
                           {activeMode === 'retirada' && (
                             <div style={{ background: '#f0fdf4', border: '1px solid #bbf7d0', borderRadius: '10px', padding: '0.75rem 0.85rem', fontSize: '0.78rem', color: '#166534' }}>
                               <div style={{ fontWeight: 800, marginBottom: '0.35rem' }}>
-                                {!canDeliver ? 'Esta loja opera com Retirada Presencial no Balcão (Grátis)' : 'Retirada Gratuita na Loja'}
+                                {!canDeliver ? 'Retirada Presencial no Balcão (Grátis)' : 'Retirada Gratuita na Loja'}
                               </div>
                               {units.length > 0 && (
                                 <div style={{ marginBottom: '0.45rem' }}>
-                                  <label style={{ display: 'block', fontSize: '0.72rem', fontWeight: 700, marginBottom: '0.2rem' }}>Escolha a unidade para retirada:</label>
+                                  <label style={{ display: 'block', fontSize: '0.72rem', fontWeight: 700, marginBottom: '0.2rem' }}>Unidade para retirada:</label>
                                   <select
                                     value={selectedPickupUnit || units[0]?.name || ''}
                                     onChange={(e) => setSelectedPickupUnit(e.target.value)}
@@ -5184,6 +5247,17 @@ function App() {
                           <span>+ R$ {cartServiceExtras.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span>
                         </div>
                       )}
+                      {activeFulfillmentMode === 'retirada' ? (
+                        <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '0.45rem', fontSize: '0.88rem', color: '#15803d', fontWeight: 600 }}>
+                          <span>Retirada na Loja</span>
+                          <span>Grátis</span>
+                        </div>
+                      ) : shippingCalcState.result?.withinRadius ? (
+                        <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '0.45rem', fontSize: '0.88rem', color: shippingCostApplied === 0 ? '#15803d' : '#475569', fontWeight: 600 }}>
+                          <span>Frete ({shippingCalcState.result.distanceKm} km)</span>
+                          <span>{shippingCostApplied === 0 ? 'Grátis' : `+ R$ ${shippingCostApplied.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`}</span>
+                        </div>
+                      ) : null}
                       {appliedCoupon && (
                         <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '0.45rem', fontSize: '0.88rem', color: '#059669', fontWeight: 600 }}>
                           <span>Cupom {appliedCoupon.code} ({appliedCoupon.discount}%)</span>
@@ -6341,356 +6415,422 @@ function App() {
         </div>
       )}
 
-      {/* Product Details & Reviews Modal */}
-      {viewingProduct && (
-        <div className="modal-overlay" style={{ zIndex: 1050 }}>
-          <div className="modal-content glass-panel" style={{ maxWidth: '600px', maxHeight: '90vh', overflowY: 'auto' }}>
-            <div className="modal-header">
-              <div style={{ flex: 1 }}>
-                  <h2 style={{ paddingRight: '1rem', margin: 0 }}>{viewingProduct.name}</h2>
-                </div>
-                <div 
-                  onClick={(e) => { e.stopPropagation(); toggleFavorite(viewingProduct); }}
-                  style={{ cursor: 'pointer', padding: '0.2rem', marginRight: '1rem', display: 'flex', alignItems: 'center' }}
-                  title="Adicionar aos Favoritos"
+      {/* Página Completa de Produto (Estilo Mercado Livre 3 Colunas no Notebook + Vertical no Celular) */}
+      {viewingProduct && (() => {
+        const imgs = (Array.isArray(viewingProduct.imageUrls) && viewingProduct.imageUrls.length > 0)
+          ? viewingProduct.imageUrls
+          : (viewingProduct.imageUrl ? [viewingProduct.imageUrl] : []);
+        const currentImg = imgs[activeImageIndex] || imgs[0] || '';
+        const revs = productReviews.filter(r => r.productId === viewingProduct.sku);
+        const avgStars = revs.length > 0 ? (revs.reduce((a, b) => a + b.stars, 0) / revs.length) : 0;
+        const prodAllowsDelivery = activeStoreCompany?.allowDelivery !== false && viewingProduct.allowDelivery !== false;
+        const prodAllowsPickup = activeStoreCompany?.allowPickup !== false && viewingProduct.allowPickup !== false;
+        const maxQty = Math.max(1, Number(viewingProduct.quantity || 1));
+        const safeQty = Math.min(maxQty, Math.max(1, Number(productViewQty || 1)));
+
+        const addViewingProductToCart = (openCartImmediately = false) => {
+          const existing = cart.find(c => c.sku === viewingProduct.sku);
+          if (existing) {
+            setCart(cart.map(c => c.sku === viewingProduct.sku ? { ...c, cartQuantity: Math.min(maxQty, c.cartQuantity + safeQty) } : c));
+          } else {
+            setCart([...cart, { ...viewingProduct, cartQuantity: safeQty, salesperson: 'Loja Online' }]);
+          }
+          setProductViewQty(1);
+          setViewingProduct(null);
+          if (openCartImmediately) {
+            setIsCartOpen(true);
+          } else {
+            alert('Produto adicionado ao carrinho!');
+          }
+        };
+
+        return (
+          <div className="ml-product-page-overlay">
+            <div className="ml-product-page-container">
+              {/* Barra superior de navegação */}
+              <div className="ml-product-topbar">
+                <button
+                  type="button"
+                  onClick={() => { setViewingProduct(null); setProductViewQty(1); }}
+                  className="ml-back-btn"
                 >
-                  <Heart size={28} fill={favorites.find(f => f.sku === viewingProduct.sku) ? '#3483fa' : 'none'} color="#3483fa" />
+                  <ArrowLeft size={18} /> Voltar para a loja
+                </button>
+                <div className="ml-breadcrumb">
+                  <span>{viewingProduct.category || 'Peças'}</span>
+                  <span>›</span>
+                  <span>SKU: {viewingProduct.sku}</span>
                 </div>
-                <button className="close-btn" onClick={() => setViewingProduct(null)}></button>
-            </div>
-            
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem', marginBottom: '2rem' }}>
-              
-                {/* Fotos */}
-                <div className="modal-ml-layout" style={{ width: "100%", background: "#fff", borderRadius: "0.5rem", padding: "1rem", display: "flex", gap: "1rem", alignItems: "flex-start" }}>
-                  {viewingProduct.imageUrls && viewingProduct.imageUrls.length > 1 && (
-                    <div className="modal-ml-thumbnails" style={{ display: "flex", gap: "0.5rem", overflow: "auto" }}>
-                      {viewingProduct.imageUrls.map((url, idx) => (
-                        <img 
-                          key={idx} 
-                          src={url} 
-                          alt={`${viewingProduct.name} ${idx}`} 
-                          onMouseEnter={() => setActiveImageIndex(idx)}
-                          onClick={() => setActiveImageIndex(idx)}
-                          style={{ 
-                            width: '50px', 
-                            height: '50px', 
-                            objectFit: 'contain', 
-                            cursor: 'pointer', 
-                            border: activeImageIndex === idx ? '2px solid #3483fa' : '1px solid #ddd',
-                            borderRadius: '4px',
-                            padding: '2px'
-                          }} 
-                        />
+              </div>
+
+              {/* Card Principal Estilo Mercado Livre (3 Colunas no Desktop / Vertical no Celular) */}
+              <div className="ml-product-main-card">
+                <div className="ml-product-grid">
+                  {/* Coluna 1: Galeria de Fotos */}
+                  <div className="ml-gallery-col">
+                    {imgs.length > 1 && (
+                      <div className="ml-thumbs-list">
+                        {imgs.map((url, idx) => (
+                          <img
+                            key={idx}
+                            src={url}
+                            alt={`${viewingProduct.name} ${idx + 1}`}
+                            onMouseEnter={() => setActiveImageIndex(idx)}
+                            onClick={() => setActiveImageIndex(idx)}
+                            className={`ml-thumb-img ${activeImageIndex === idx ? 'active' : ''}`}
+                          />
+                        ))}
+                      </div>
+                    )}
+                    <div className="ml-main-photo-box">
+                      {currentImg ? (
+                        <img src={currentImg} alt={viewingProduct.name} className="ml-main-photo" />
+                      ) : (
+                        <div style={{ width: '100%', height: '320px', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#94a3b8' }}>
+                          <Package size={64} />
+                        </div>
+                      )}
+                      {viewingProduct.freeShipping && prodAllowsDelivery && (
+                        <span className="ml-free-ship-tag">Frete Grátis</span>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Coluna 2: Informações Centrais */}
+                  <div className="ml-info-col">
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem', marginBottom: '0.35rem' }}>
+                      <span style={{ fontSize: '0.82rem', color: '#64748b' }}>
+                        Novo &nbsp;|&nbsp; +{viewingProduct.sold || 0} vendidos
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => toggleFavorite(viewingProduct)}
+                        style={{ background: 'transparent', border: 'none', cursor: 'pointer', padding: '4px', display: 'flex', alignItems: 'center' }}
+                        title="Favoritar"
+                      >
+                        <Heart size={23} fill={favorites.find(f => f.sku === viewingProduct.sku) ? '#FF921C' : 'none'} color="#FF921C" />
+                      </button>
+                    </div>
+
+                    <h1 className="ml-product-title">{viewingProduct.name}</h1>
+
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', margin: '0.5rem 0 0.9rem', fontSize: '0.88rem' }}>
+                      {revs.length > 0 ? (
+                        <>
+                          <strong style={{ color: '#0f172a' }}>{avgStars.toFixed(1)}</strong>
+                          <span style={{ color: '#FF921C', letterSpacing: '1px' }}>
+                            {'★'.repeat(Math.round(avgStars))}<span style={{ color: '#cbd5e1' }}>{'★'.repeat(5 - Math.round(avgStars))}</span>
+                          </span>
+                          <span style={{ color: '#64748b' }}>({revs.length} avaliações)</span>
+                        </>
+                      ) : (
+                        <span style={{ color: '#94a3b8' }}>Sem avaliações ainda</span>
+                      )}
+                    </div>
+
+                    {viewingProduct.isOffer && viewingProduct.originalPrice && (
+                      <div style={{ fontSize: '0.92rem', color: '#94a3b8', textDecoration: 'line-through' }}>
+                        R$ {Number(viewingProduct.originalPrice).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                      </div>
+                    )}
+                    <div className="ml-price-big">
+                      R$ {Number(viewingProduct.price).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                    </div>
+                    {viewingProduct.allowInstallments && viewingProduct.maxInstallments > 1 && (
+                      <div style={{ fontSize: '0.94rem', color: '#00a650', fontWeight: 600, marginTop: '0.2rem' }}>
+                        em até {viewingProduct.maxInstallments}x de R$ {(() => {
+                          const basePrice = Number(viewingProduct.price);
+                          const inst = Number(viewingProduct.maxInstallments);
+                          const finalP = viewingProduct.hasInterest ? basePrice * (1 + (Number(viewingProduct.interestRate || 0) / 100)) : basePrice;
+                          return (finalP / inst).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+                        })()} {viewingProduct.hasInterest ? 'com juros' : 'sem juros'}
+                      </div>
+                    )}
+
+                    {/* O que você precisa saber sobre este produto */}
+                    <div style={{ marginTop: '1.35rem', borderTop: '1px solid #f1f5f9', paddingTop: '1rem' }}>
+                      <div style={{ fontSize: '0.92rem', fontWeight: 800, color: '#0f172a', marginBottom: '0.6rem' }}>
+                        O que você precisa saber sobre este produto
+                      </div>
+                      {viewingProduct.description && (
+                        <p style={{ margin: '0 0 0.7rem', fontSize: '0.88rem', color: '#475569', lineHeight: 1.55 }}>
+                          {viewingProduct.description}
+                        </p>
+                      )}
+                      {Array.isArray(viewingProduct.specifications) && viewingProduct.specifications.length > 0 && (
+                        <ul style={{ margin: 0, paddingLeft: '1.15rem', display: 'flex', flexDirection: 'column', gap: '0.35rem', fontSize: '0.86rem', color: '#334155' }}>
+                          {viewingProduct.specifications.slice(0, 6).map((s, idx) => (
+                            <li key={idx}><strong>{s.label}:</strong> {s.value}</li>
+                          ))}
+                        </ul>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Coluna 3: Box de Compra Fixo (Estilo Mercado Livre) */}
+                  <div className="ml-buy-box">
+                    {/* Entrega e Retirada */}
+                    <div style={{ marginBottom: '1rem', paddingBottom: '0.9rem', borderBottom: '1px solid #f1f5f9' }}>
+                      {prodAllowsPickup && (
+                        <div style={{ display: 'flex', alignItems: 'flex-start', gap: '0.5rem', marginBottom: prodAllowsDelivery ? '0.7rem' : 0 }}>
+                          <MapPin size={17} color="#16a34a" style={{ flexShrink: 0, marginTop: '2px' }} />
+                          <div style={{ fontSize: '0.84rem', lineHeight: 1.4 }}>
+                            <div style={{ fontWeight: 800, color: '#15803d' }}>Retirada grátis na loja</div>
+                            <div style={{ fontSize: '0.76rem', color: '#64748b' }}>Retire direto no balcão da {activeStoreCompany?.name || 'loja'} sem custo de frete.</div>
+                          </div>
+                        </div>
+                      )}
+
+                      {prodAllowsDelivery && (
+                        <div>
+                          <div style={{ fontSize: '0.82rem', fontWeight: 700, color: '#0f172a', marginBottom: '0.35rem' }}>
+                            {viewingProduct.freeShipping ? 'Entrega com Frete Grátis' : 'Calcular entrega por CEP (km):'}
+                          </div>
+                          <div style={{ display: 'flex', gap: '0.4rem' }}>
+                            <input
+                              type="text"
+                              placeholder="00000-000"
+                              maxLength={9}
+                              value={shippingZipInput || customerInfo?.zip || ''}
+                              onChange={(e) => setShippingZipInput(e.target.value)}
+                              style={{ flex: 1, minWidth: 0, padding: '0.48rem 0.65rem', borderRadius: '8px', border: '1px solid #cbd5e1', fontSize: '0.83rem' }}
+                            />
+                            <button
+                              type="button"
+                              className="btn-secondary"
+                              disabled={shippingCalcState.loading}
+                              onClick={() => handleCalculateShipping(shippingZipInput || customerInfo?.zip || '', Number(viewingProduct.price || 0) * safeQty, !!viewingProduct.freeShipping)}
+                              style={{ padding: '0.48rem 0.75rem', borderRadius: '8px', fontSize: '0.78rem', fontWeight: 700, flexShrink: 0 }}
+                            >
+                              {shippingCalcState.loading ? '...' : 'Calcular'}
+                            </button>
+                          </div>
+                          {shippingCalcState.error && (
+                            <div style={{ marginTop: '0.4rem', fontSize: '0.75rem', color: '#dc2626' }}>{shippingCalcState.error}</div>
+                          )}
+                          {shippingCalcState.result && (
+                            <div style={{
+                              marginTop: '0.45rem', padding: '0.5rem 0.65rem', borderRadius: '8px', fontSize: '0.76rem', lineHeight: 1.4,
+                              background: shippingCalcState.result.withinRadius ? '#f0fdf4' : '#fffbeb',
+                              color: shippingCalcState.result.withinRadius ? '#166534' : '#92400e',
+                              border: shippingCalcState.result.withinRadius ? '1px solid #bbf7d0' : '1px solid #fde68a',
+                            }}>
+                              <strong>{shippingCalcState.result.message}</strong>
+                              {shippingCalcState.result.estimatedText && <div>{shippingCalcState.result.estimatedText}</div>}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Estoque e Quantidade */}
+                    <div style={{ marginBottom: '1rem' }}>
+                      <div style={{ fontWeight: 800, fontSize: '0.9rem', color: viewingProduct.quantity > 0 ? '#0f172a' : '#dc2626', marginBottom: '0.45rem' }}>
+                        {viewingProduct.quantity > 0 ? 'Estoque disponível' : 'Produto esgotado'}
+                      </div>
+                      {viewingProduct.quantity > 0 && (
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.86rem', color: '#334155' }}>
+                          <span>Quantidade:</span>
+                          <select
+                            value={safeQty}
+                            onChange={(e) => setProductViewQty(Number(e.target.value))}
+                            style={{ padding: '0.35rem 0.6rem', borderRadius: '8px', border: '1px solid #cbd5e1', fontWeight: 700, background: '#fff' }}
+                          >
+                            {Array.from({ length: Math.min(20, maxQty) }, (_, idx) => idx + 1).map(n => (
+                              <option key={n} value={n}>{n} {n === 1 ? 'unidade' : 'unidades'}</option>
+                            ))}
+                          </select>
+                          <span style={{ fontSize: '0.76rem', color: '#64748b' }}>({viewingProduct.quantity} disponíveis)</span>
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Botões de Ação */}
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '0.6rem' }}>
+                      <button
+                        type="button"
+                        className="btn-primary"
+                        disabled={viewingProduct.quantity <= 0}
+                        onClick={() => addViewingProductToCart(true)}
+                        style={{ width: '100%', padding: '0.85rem', borderRadius: '10px', fontSize: '0.96rem', fontWeight: 800 }}
+                      >
+                        Comprar agora
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        disabled={viewingProduct.quantity <= 0}
+                        onClick={() => addViewingProductToCart(false)}
+                        style={{ width: '100%', padding: '0.8rem', borderRadius: '10px', fontSize: '0.92rem', fontWeight: 700, color: '#ea580c', borderColor: '#fed7aa', background: '#fff7ed' }}
+                      >
+                        Adicionar ao carrinho
+                      </button>
+                    </div>
+
+                    <div style={{ marginTop: '1rem', paddingTop: '0.8rem', borderTop: '1px solid #f1f5f9', fontSize: '0.78rem', color: '#64748b', lineHeight: 1.45 }}>
+                      Vendido e entregue por <strong style={{ color: '#0f172a' }}>{activeStoreCompany?.name || 'Resende Auto Peças'}</strong>
+                      {viewingProduct.batchCode && <div>Lote: <strong>{viewingProduct.batchCode}</strong></div>}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Ficha Técnica Completa */}
+                {(viewingProduct.description || (Array.isArray(viewingProduct.specifications) && viewingProduct.specifications.length > 0)) && (
+                  <div style={{ borderTop: '1px solid #e2e8f0', paddingTop: '1.5rem', marginTop: '1.75rem' }}>
+                    <h3 style={{ margin: '0 0 0.85rem 0', color: '#0f172a', fontSize: '1.15rem' }}>Características e Ficha Técnica</h3>
+                    {Array.isArray(viewingProduct.specifications) && viewingProduct.specifications.length > 0 && (
+                      <div style={{ border: '1px solid #e2e8f0', borderRadius: '10px', overflow: 'hidden' }}>
+                        {viewingProduct.specifications.map((spec, idx) => (
+                          <div
+                            key={`spec-view-${idx}`}
+                            style={{
+                              display: 'grid',
+                              gridTemplateColumns: 'minmax(120px, 34%) 1fr',
+                              gap: '0.75rem',
+                              padding: '0.7rem 1rem',
+                              background: idx % 2 === 0 ? '#f8fafc' : '#ffffff',
+                              borderTop: idx > 0 ? '1px solid #e2e8f0' : 'none',
+                              fontSize: '0.88rem'
+                            }}
+                          >
+                            <span style={{ fontWeight: 700, color: '#334155' }}>{spec.label}</span>
+                            <span style={{ color: '#0f172a' }}>{spec.value}</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Perguntas e Respostas no Anúncio */}
+                <div style={{ borderTop: '1px solid #e2e8f0', paddingTop: '1.5rem', marginTop: '1.75rem' }}>
+                  <h3 style={{ margin: '0 0 0.35rem 0', color: '#0f172a', fontSize: '1.15rem' }}>Perguntas e Respostas</h3>
+                  <p style={{ margin: '0 0 0.9rem 0', fontSize: '0.85rem', color: '#64748b' }}>
+                    Dúvidas sobre aplicação, compatibilidade ou retirada? Pergunte direto para <strong>{activeStoreCompany?.name || 'a loja'}</strong>!
+                  </p>
+                  <form
+                    onSubmit={async (e) => {
+                      e.preventDefault();
+                      const qText = newProductQuestion.trim();
+                      if (!qText) return;
+                      if (!customerInfo) {
+                        alert('Faça login para enviar sua dúvida sobre este produto.');
+                        return;
+                      }
+                      setIsPostingQuestion(true);
+                      try {
+                        const nowIso = new Date().toISOString();
+                        const storeCnpj = activeStoreCompany?.cnpj || customerInfo.cnpj || '';
+                        await addDoc(collection(db, 'product_questions'), {
+                          companyCnpj: storeCnpj,
+                          productId: viewingProduct.id,
+                          productSku: viewingProduct.sku || '',
+                          productName: viewingProduct.name || '',
+                          customerUid: customerInfo.uid || auth.currentUser?.uid || '',
+                          customerName: customerInfo.name || 'Cliente',
+                          customerEmail: String(customerInfo.email || auth.currentUser?.email || '').trim().toLowerCase(),
+                          question: qText,
+                          answer: '',
+                          answeredBy: '',
+                          answeredAt: '',
+                          status: 'Pendente',
+                          createdAt: nowIso,
+                        });
+                        try {
+                          await addDoc(collection(db, 'admin_notifications'), {
+                            type: 'question',
+                            title: `Nova pergunta no anúncio: ${viewingProduct.name}`,
+                            body: `${customerInfo.name || 'Cliente'} perguntou: "${qText.slice(0, 120)}"`,
+                            companyCnpj: storeCnpj,
+                            productId: viewingProduct.id,
+                            createdAt: nowIso,
+                          });
+                        } catch {}
+                        setNewProductQuestion('');
+                        alert('Sua dúvida foi enviada para a loja! Assim que responderem, aparecerá aqui no anúncio.');
+                      } catch (qErr) {
+                        alert('Não foi possível enviar sua pergunta: ' + (qErr?.message || 'tente novamente.'));
+                      }
+                      setIsPostingQuestion(false);
+                    }}
+                    style={{ display: 'flex', gap: '0.5rem', marginBottom: '1rem', flexWrap: 'wrap' }}
+                  >
+                    <input
+                      type="text"
+                      placeholder="Ex: Serve na minha moto/bicicleta? Posso retirar hoje?"
+                      value={newProductQuestion}
+                      onChange={(e) => setNewProductQuestion(e.target.value)}
+                      style={{ flex: '1 1 260px', padding: '0.72rem 0.95rem', borderRadius: '10px', border: '1px solid #cbd5e1', fontSize: '0.9rem' }}
+                    />
+                    <button type="submit" className="btn-primary" disabled={isPostingQuestion || !newProductQuestion.trim()} style={{ padding: '0.72rem 1.25rem', borderRadius: '10px', fontWeight: 700 }}>
+                      {isPostingQuestion ? 'Enviando...' : 'Perguntar'}
+                    </button>
+                  </form>
+
+                  {(() => {
+                    const currentUid = customerInfo?.uid || auth.currentUser?.uid || '';
+                    const itemQuestions = productQuestions.filter(q =>
+                      (q.productId === viewingProduct.id || (q.productSku && q.productSku === viewingProduct.sku)) &&
+                      (q.answer || (currentUid && q.customerUid === currentUid) || (customerInfo?.email && q.customerEmail === customerInfo.email.toLowerCase()))
+                    );
+                    if (itemQuestions.length === 0) {
+                      return <p style={{ color: '#64748b', fontSize: '0.86rem', margin: 0 }}>Nenhuma pergunta ainda. Seja o primeiro a perguntar!</p>;
+                    }
+                    return (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
+                        {itemQuestions.map((q) => (
+                          <div key={q.id} style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: '10px', padding: '0.9rem 1rem' }}>
+                            <div style={{ fontSize: '0.9rem', color: '#0f172a', fontWeight: 600 }}>{q.question}</div>
+                            <div style={{ fontSize: '0.74rem', color: '#64748b', marginTop: '0.2rem' }}>
+                              {q.customerName || 'Cliente'} · {q.createdAt ? new Date(q.createdAt).toLocaleDateString('pt-BR') : ''}
+                            </div>
+                            {q.answer ? (
+                              <div style={{ marginTop: '0.55rem', paddingLeft: '0.8rem', borderLeft: '3px solid #f97316', fontSize: '0.86rem', color: '#334155', lineHeight: 1.5 }}>
+                                <div style={{ fontWeight: 700, fontSize: '0.74rem', color: '#c2410c', marginBottom: '0.15rem' }}>
+                                  Resposta de {activeStoreCompany?.name || 'Loja'} · {q.answeredAt ? new Date(q.answeredAt).toLocaleDateString('pt-BR') : ''}
+                                </div>
+                                {q.answer}
+                              </div>
+                            ) : (
+                              <div style={{ marginTop: '0.45rem', fontSize: '0.76rem', color: '#b45309', fontWeight: 600 }}>Aguardando resposta da loja...</div>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    );
+                  })()}
+                </div>
+
+                {/* Opiniões do Produto */}
+                <div style={{ borderTop: '1px solid #e2e8f0', paddingTop: '1.5rem', marginTop: '1.75rem' }}>
+                  <h3 style={{ margin: '0 0 1rem 0', color: '#0f172a', fontSize: '1.15rem' }}>Opiniões do Produto</h3>
+                  {revs.length === 0 ? (
+                    <p style={{ color: '#64748b', margin: 0 }}>Este produto ainda não possui avaliações.</p>
+                  ) : (
+                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: '0.9rem' }}>
+                      {revs.map((r, i) => (
+                        <div key={i} style={{ background: '#f8fafc', padding: '1rem', borderRadius: '10px', border: '1px solid #e2e8f0' }}>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '0.4rem' }}>
+                            <span style={{ fontWeight: 700, color: '#0f172a' }}>{r.customerName || 'Cliente'}</span>
+                            <span style={{ color: '#ff921c' }}>{'★'.repeat(r.stars)}{'☆'.repeat(5 - r.stars)}</span>
+                          </div>
+                          <p style={{ margin: '0 0 0.5rem 0', color: '#475569', fontSize: '0.88rem' }}>{r.comment}</p>
+                          {r.photo && (
+                            <img src={r.photo} alt="Foto do Produto" style={{ width: '76px', height: '76px', objectFit: 'cover', borderRadius: '6px', border: '1px solid #cbd5e1' }} />
+                          )}
+                          <div style={{ fontSize: '0.74rem', color: '#94a3b8', marginTop: '0.4rem' }}>
+                            {new Date(r.date).toLocaleDateString('pt-BR')}
+                          </div>
+                        </div>
                       ))}
                     </div>
                   )}
-                  <div style={{ flex: 1, position: 'relative', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                    {viewingProduct.imageUrls && viewingProduct.imageUrls.length > 0 ? (
-                      <img 
-                        src={viewingProduct.imageUrls[activeImageIndex]} 
-                        alt={viewingProduct.name} 
-                        style={{ width: '100%', maxHeight: '400px', objectFit: 'contain' }} 
-                      />
-                    ) : viewingProduct.imageUrl ? (
-                      <img src={viewingProduct.imageUrl} alt={viewingProduct.name} style={{ width: '100%', maxHeight: '400px', objectFit: 'contain' }} />
-                    ) : (
-                      <div style={{ width: '100%', height: '300px', background: 'var(--background-color)', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '5rem' }}>
-                        📦
-                      </div>
-                    )}
-                    {viewingProduct.freeShipping && (
-                      <div style={{ position: 'absolute', top: '10px', left: '10px', background: '#00a650', color: 'white', padding: '0.3rem 0.6rem', borderRadius: '4px', fontSize: '0.85rem', fontWeight: 'bold', zIndex: 10 }}>
-                        Frete Grátis
-                      </div>
-                    )}
-                  </div>
-                </div>
-                
-                {/* Detalhes */}
-              <div>
-                <h3 style={{ margin: '0 0 0.5rem 0', color: 'var(--text-primary)' }}>Detalhes do Produto</h3>
-                
-                {(() => {
-                  const revs = productReviews.filter(r => r.productId === viewingProduct.sku);
-                  const avg = revs.length > 0 ? revs.reduce((a, b) => a + b.stars, 0) / revs.length : 0;
-                  return (
-                    <div style={{ fontSize: '0.9rem', color: revs.length > 0 ? '#ff921c' : '#999', margin: '0 0 1rem 0', display: 'flex', alignItems: 'center', gap: '0.25rem' }}>
-                      {revs.length > 0 ? (
-                        <>
-                          {'★'.repeat(Math.round(avg))}<span style={{ color: '#ccc' }}>{'★'.repeat(5 - Math.round(avg))}</span> 
-                          <span style={{ color: '#666' }}>({revs.length} avaliações)</span>
-                        </>
-                      ) : (
-                        'Sem avaliações ainda'
-                      )}
-                    </div>
-                  );
-                })()}
-
-                <p style={{ margin: '0 0 0.25rem 0', color: 'var(--text-secondary)', fontSize: '0.9rem' }}>SKU: {viewingProduct.sku}</p>
-                <p style={{ margin: '0 0 0.25rem 0', color: 'var(--text-secondary)', fontSize: '0.9rem' }}>Categoria: {viewingProduct.category || 'Outros'}</p>
-                <p style={{ margin: '0 0 0.25rem 0', color: 'var(--text-secondary)', fontSize: '0.9rem' }}>Vendas: {viewingProduct.sold || 0} vendidos</p>
-                <p style={{ margin: '0 0 0.25rem 0', color: activeStoreCompany?.allowDelivery === false ? '#15803d' : '#3483fa', fontSize: '0.9rem', fontWeight: '600' }}>
-                  {activeStoreCompany?.allowDelivery === false
-                    ? 'Retirada gratuita na loja (balcão)'
-                    : activeStoreCompany?.allowPickup !== false
-                      ? `Entrega em até ${viewingProduct.deliveryDays || 3} dias · ou Retirada Grátis na Loja`
-                      : `Chegará em até ${viewingProduct.deliveryDays || 3} dias`}
-                </p>
-                <p style={{ margin: '0 0 0.25rem 0', color: 'var(--text-secondary)', fontSize: '0.9rem' }}>Em estoque: <span style={{ fontWeight: 'bold', color: 'var(--text-primary)' }}>{viewingProduct.quantity} und</span></p>
-                
-                <div style={{ margin: '1rem 0 0 0', fontSize: '1.8rem', fontWeight: 'bold', color: viewingProduct.isOffer ? 'var(--danger)' : 'var(--primary-color)' }}>
-                  R$ {Number(viewingProduct.price).toLocaleString('pt-BR', {minimumFractionDigits: 2, maximumFractionDigits: 2})}
-                </div>
-                {viewingProduct.allowInstallments && viewingProduct.maxInstallments > 1 && (
-                  <div style={{ fontSize: '0.95rem', color: '#00a650', marginBottom: '1rem', fontWeight: '500' }}>
-                    em {viewingProduct.maxInstallments}x de R$ {(() => {
-                      const basePrice = Number(viewingProduct.price);
-                      const installments = Number(viewingProduct.maxInstallments);
-                      const finalPrice = viewingProduct.hasInterest ? basePrice * (1 + (Number(viewingProduct.interestRate || 0) / 100)) : basePrice;
-                      return (finalPrice / installments).toLocaleString('pt-BR', {minimumFractionDigits: 2, maximumFractionDigits: 2});
-                    })()} {viewingProduct.hasInterest ? 'com juros' : 'sem juros'}
-                  </div>
-                )}
-                <div className="modal-buttons-row" style={{ display: "flex", gap: "0.5rem" }}>
-                    <button 
-                      className="btn-secondary" 
-                    disabled={viewingProduct.quantity <= 0}
-                    style={{ flex: 1, padding: '0.75rem', fontSize: '1rem', color: 'var(--primary-color)', borderColor: 'var(--primary-color)' }}
-                    onClick={() => {
-                      const existing = cart.find(c => c.sku === viewingProduct.sku && c.salesperson === 'Atendimento');
-                      if (existing) {
-                        setCart(cart.map(c => (c.sku === viewingProduct.sku && c.salesperson === 'Atendimento') ? { ...c, cartQuantity: c.cartQuantity + 1 } : c));
-                      } else {
-                        setCart([...cart, { ...viewingProduct, cartQuantity: 1, salesperson: 'Atendimento' }]);
-                      }
-                      setViewingProduct(null);
-                      alert('Adicionado ao carrinho com sucesso!');
-                    }}
-                  >
-                    Adicionar Rápido
-                  </button>
-                  <button 
-                    className="btn-primary" 
-                    disabled={viewingProduct.quantity <= 0}
-                    style={{ flex: 1, padding: '0.75rem', fontSize: '1rem' }}
-                    onClick={() => { setPurchaseItem(viewingProduct); setPurchaseQuantity(1); setViewingProduct(null); }}
-                  >
-                    Comprar Agora
-                  </button>
                 </div>
               </div>
-            </div>
-
-            {/* Serviço Acompanhado & Agendamento */}
-            {viewingProduct.includesService && (
-              <div style={{ marginTop: '1.25rem', background: '#eff6ff', border: '1px solid #93c5fd', borderRadius: '12px', padding: '1rem 1.15rem' }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem', marginBottom: '0.4rem' }}>
-                  <h3 style={{ margin: 0, color: '#1e3a8a', fontSize: '1rem' }}>
-                    Serviço Acompanhado: {viewingProduct.serviceName || 'Atendimento Técnico'}
-                  </h3>
-                  <span style={{ fontSize: '0.74rem', fontWeight: 800, background: '#2563eb', color: '#ffffff', padding: '0.2rem 0.65rem', borderRadius: '999px' }}>
-                    {viewingProduct.servicePaymentOnSpot !== false ? 'Pagamento na Hora · Agendamento' : 'Serviço Incluso'}
-                  </span>
-                </div>
-                {viewingProduct.serviceDescription && (
-                  <p style={{ margin: '0.25rem 0 0.5rem 0', fontSize: '0.86rem', color: '#1e40af', lineHeight: 1.45 }}>
-                    {viewingProduct.serviceDescription}
-                  </p>
-                )}
-                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '1rem', fontSize: '0.8rem', color: '#1e3a8a', fontWeight: 600 }}>
-                  {viewingProduct.serviceDuration && <span>Duração estimada: <strong>{viewingProduct.serviceDuration}</strong></span>}
-                  <span>
-                    Valor do serviço:{' '}
-                    <strong>
-                      {Number(viewingProduct.servicePrice || 0) > 0
-                        ? `+ R$ ${Number(viewingProduct.servicePrice).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
-                        : 'Incluso no valor do produto'}
-                    </strong>
-                  </span>
-                </div>
-                {viewingProduct.servicePaymentOnSpot !== false && (
-                  <div style={{ marginTop: '0.45rem', fontSize: '0.77rem', color: '#1d4ed8' }}>
-                    Ao adicionar ao carrinho e finalizar, você escolhe data e horário e uma <strong>Ordem de Serviço</strong> é aberta automaticamente — sem cobrança online antecipada.
-                  </div>
-                )}
-              </div>
-            )}
-
-            {/* Descrição & Ficha Técnica / Características */}
-            {(viewingProduct.description || (Array.isArray(viewingProduct.specifications) && viewingProduct.specifications.length > 0)) && (
-              <div style={{ borderTop: '1px solid var(--glass-border)', paddingTop: '1.25rem', marginTop: '1.25rem' }}>
-                <h3 style={{ margin: '0 0 0.85rem 0', color: 'var(--text-primary)' }}>Ficha Técnica e Características</h3>
-                {viewingProduct.description && (
-                  <p style={{ margin: '0 0 1rem 0', color: '#475569', fontSize: '0.9rem', lineHeight: 1.55, background: '#f8fafc', padding: '0.85rem 1rem', borderRadius: '10px', border: '1px solid #e2e8f0' }}>
-                    {viewingProduct.description}
-                  </p>
-                )}
-                {Array.isArray(viewingProduct.specifications) && viewingProduct.specifications.length > 0 && (
-                  <div style={{ border: '1px solid #e2e8f0', borderRadius: '10px', overflow: 'hidden' }}>
-                    {viewingProduct.specifications.map((spec, idx) => (
-                      <div
-                        key={`spec-view-${idx}`}
-                        style={{
-                          display: 'grid',
-                          gridTemplateColumns: 'minmax(110px, 38%) 1fr',
-                          gap: '0.75rem',
-                          padding: '0.65rem 0.9rem',
-                          background: idx % 2 === 0 ? '#f8fafc' : '#ffffff',
-                          borderTop: idx > 0 ? '1px solid #e2e8f0' : 'none',
-                          fontSize: '0.86rem'
-                        }}
-                      >
-                        <span style={{ fontWeight: 700, color: '#334155' }}>{spec.label}</span>
-                        <span style={{ color: '#0f172a' }}>{spec.value}</span>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-            )}
-
-            {/* Perguntas e Respostas no Anúncio (Estilo Mercado Livre) */}
-            <div style={{ borderTop: '1px solid var(--glass-border)', paddingTop: '1.25rem', marginTop: '1.25rem' }}>
-              <h3 style={{ margin: '0 0 0.35rem 0', color: 'var(--text-primary)' }}>Perguntas e Respostas</h3>
-              <p style={{ margin: '0 0 0.85rem 0', fontSize: '0.84rem', color: '#64748b' }}>
-                Tem alguma dúvida sobre aplicação, compatibilidade ou retirada? Pergunte direto para <strong>{activeStoreCompany?.name || 'a loja'}</strong> aqui no anúncio!
-              </p>
-              <form
-                onSubmit={async (e) => {
-                  e.preventDefault();
-                  const qText = newProductQuestion.trim();
-                  if (!qText) return;
-                  if (!customerInfo) {
-                    alert('Faça login para enviar sua dúvida sobre este produto.');
-                    return;
-                  }
-                  setIsPostingQuestion(true);
-                  try {
-                    const nowIso = new Date().toISOString();
-                    const storeCnpj = activeStoreCompany?.cnpj || customerInfo.cnpj || '';
-                    await addDoc(collection(db, 'product_questions'), {
-                      companyCnpj: storeCnpj,
-                      productId: viewingProduct.id,
-                      productSku: viewingProduct.sku || '',
-                      productName: viewingProduct.name || '',
-                      customerUid: customerInfo.uid || auth.currentUser?.uid || '',
-                      customerName: customerInfo.name || 'Cliente',
-                      customerEmail: String(customerInfo.email || auth.currentUser?.email || '').trim().toLowerCase(),
-                      question: qText,
-                      answer: '',
-                      answeredBy: '',
-                      answeredAt: '',
-                      status: 'Pendente',
-                      createdAt: nowIso,
-                    });
-                    try {
-                      await addDoc(collection(db, 'admin_notifications'), {
-                        type: 'question',
-                        title: `Nova pergunta no anúncio: ${viewingProduct.name}`,
-                        body: `${customerInfo.name || 'Cliente'} perguntou: "${qText.slice(0, 120)}"`,
-                        companyCnpj: storeCnpj,
-                        productId: viewingProduct.id,
-                        createdAt: nowIso,
-                      });
-                    } catch {}
-                    setNewProductQuestion('');
-                    alert('Sua dúvida foi enviada para a loja! Assim que responderem, aparecerá aqui no anúncio.');
-                  } catch (qErr) {
-                    alert('Não foi possível enviar sua pergunta: ' + (qErr?.message || 'tente novamente.'));
-                  }
-                  setIsPostingQuestion(false);
-                }}
-                style={{ display: 'flex', gap: '0.5rem', marginBottom: '1rem', flexWrap: 'wrap' }}
-              >
-                <input
-                  type="text"
-                  placeholder="Ex: Serve na minha moto/carro? Posso retirar hoje?"
-                  value={newProductQuestion}
-                  onChange={(e) => setNewProductQuestion(e.target.value)}
-                  style={{ flex: '1 1 220px', padding: '0.68rem 0.9rem', borderRadius: '10px', border: '1px solid #cbd5e1', fontSize: '0.88rem' }}
-                />
-                <button type="submit" className="btn-primary" disabled={isPostingQuestion || !newProductQuestion.trim()} style={{ padding: '0.68rem 1.15rem', borderRadius: '10px', fontWeight: 700 }}>
-                  {isPostingQuestion ? 'Enviando...' : 'Perguntar'}
-                </button>
-              </form>
-
-              {(() => {
-                const currentUid = customerInfo?.uid || auth.currentUser?.uid || '';
-                const itemQuestions = productQuestions.filter(q =>
-                  (q.productId === viewingProduct.id || (q.productSku && q.productSku === viewingProduct.sku)) &&
-                  (q.answer || (currentUid && q.customerUid === currentUid) || (customerInfo?.email && q.customerEmail === customerInfo.email.toLowerCase()))
-                );
-                if (itemQuestions.length === 0) {
-                  return <p style={{ color: '#64748b', fontSize: '0.85rem', margin: 0 }}>Nenhuma pergunta ainda. Seja o primeiro a perguntar!</p>;
-                }
-                return (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
-                    {itemQuestions.map((q) => (
-                      <div key={q.id} style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: '10px', padding: '0.85rem 1rem' }}>
-                        <div style={{ fontSize: '0.88rem', color: '#0f172a', fontWeight: 600 }}>
-                          {q.question}
-                        </div>
-                        <div style={{ fontSize: '0.73rem', color: '#64748b', marginTop: '0.2rem' }}>
-                          Perguntado por {q.customerName || 'Cliente'} · {q.createdAt ? new Date(q.createdAt).toLocaleDateString('pt-BR') : ''}
-                        </div>
-                        {q.answer ? (
-                          <div style={{ marginTop: '0.55rem', paddingLeft: '0.75rem', borderLeft: '3px solid #f97316', fontSize: '0.85rem', color: '#334155', lineHeight: 1.45 }}>
-                            <div style={{ fontWeight: 700, fontSize: '0.74rem', color: '#c2410c', marginBottom: '0.15rem' }}>
-                              Resposta de {activeStoreCompany?.name || 'Loja'} · {q.answeredAt ? new Date(q.answeredAt).toLocaleDateString('pt-BR') : ''}
-                            </div>
-                            {q.answer}
-                          </div>
-                        ) : (
-                          <div style={{ marginTop: '0.45rem', fontSize: '0.76rem', color: '#b45309', fontWeight: 600 }}>
-                            Aguardando resposta da loja...
-                          </div>
-                        )}
-                      </div>
-                    ))}
-                  </div>
-                );
-              })()}
-            </div>
-
-            <div style={{ borderTop: '1px solid var(--glass-border)', paddingTop: '1.5rem', marginTop: '1.25rem' }}>
-              <h3 style={{ margin: '0 0 1rem 0', color: 'var(--text-primary)' }}>Opiniões do Produto</h3>
-              
-              {(() => {
-                const revs = productReviews.filter(r => r.productId === viewingProduct.sku);
-                if (revs.length === 0) return <p style={{ color: 'var(--text-secondary)' }}>Este produto ainda não possui avaliações.</p>;
-                
-                return (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
-                    {revs.map((r, i) => (
-                      <div key={i} style={{ background: '#f9f9f9', padding: '1rem', borderRadius: '0.5rem', border: '1px solid #eee' }}>
-                        <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '0.5rem' }}>
-                          <span style={{ fontWeight: 'bold', color: 'var(--text-primary)' }}>{r.customerName || 'Cliente Anônimo'}</span>
-                          <span style={{ color: '#ff921c' }}>{'★'.repeat(r.stars)}{'☆'.repeat(5 - r.stars)}</span>
-                        </div>
-                        <p style={{ margin: '0 0 0.5rem 0', color: '#555', fontSize: '0.9rem' }}>{r.comment}</p>
-                        {r.photo && (
-                          <div style={{ marginTop: '0.5rem' }}>
-                            <img src={r.photo} alt="Foto do Produto" style={{ width: '80px', height: '80px', objectFit: 'cover', borderRadius: '4px', border: '1px solid #ddd' }} />
-                          </div>
-                        )}
-                        <div style={{ fontSize: '0.75rem', color: '#aaa', marginTop: '0.5rem' }}>
-                          Enviado em {new Date(r.date).toLocaleDateString()}
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                );
-              })()}
-            </div>
-            
-            <div className="form-actions" style={{ marginTop: '2rem' }}>
-              <button className="btn-secondary" onClick={() => setViewingProduct(null)}>Fechar</button>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* Chat em Tela Cheia Opaca (App e Site) */}
       {internalChat && (() => {
@@ -7316,20 +7456,6 @@ function App() {
 
             {supportModalTab === 'abrir' ? (
               <>
-                {/* Atalho direto para Meus Serviços */}
-                <div style={{ background: '#fff7ed', border: '1px solid #fed7aa', borderRadius: '12px', padding: '0.8rem 1rem', marginBottom: '1rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.6rem' }}>
-                  <div style={{ fontSize: '0.8rem', color: '#9a3412', lineHeight: 1.4, flex: '1 1 200px' }}>
-                    <strong>Meus Serviços e Agendamentos:</strong> acompanhe ordens de serviço ou agende um horário.
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => { setShowSupportModal(false); setServicesModalTab('lista'); setShowMyServicesModal(true); }}
-                    style={{ background: '#f97316', color: '#ffffff', border: 'none', borderRadius: '8px', padding: '0.45rem 0.8rem', fontSize: '0.76rem', fontWeight: 700, cursor: 'pointer', flexShrink: 0 }}
-                  >
-                    Abrir Meus Serviços
-                  </button>
-                </div>
-
                 <form onSubmit={async (e) => {
                   e.preventDefault();
                   if (!supportMessage.trim()) return;
@@ -7343,7 +7469,7 @@ function App() {
                     const protocol = `CH-${Math.floor(100000 + Math.random() * 900000)}`;
                     const nowIso = new Date().toISOString();
                     const linkedDeal = supportOrderId ? deals.find(d => d.id === supportOrderId) : null;
-                    const storeCnpj = customerInfo?.cnpj || activeStoreCompany?.cnpj || '';
+                    const storeCnpj = activeStoreCompany?.cnpj || customerInfo?.cnpj || '';
                     const storeName = activeStoreCompany?.name || 'Loja';
 
                     const ticketPayload = {
@@ -7370,6 +7496,31 @@ function App() {
 
                     const docRef = await addDoc(collection(db, 'support_tickets'), ticketPayload);
 
+                    // Em solicitação de cancelamento vinculada a um pedido, NÃO cancela nem estorna automaticamente:
+                    // registra no Chat do Pedido para a loja conversar, verificar e responder antes de qualquer aprovação!
+                    if (supportCategory === 'Cancelamento / Reembolso' && linkedDeal) {
+                      try {
+                        const prevMsgs = Array.isArray(linkedDeal.messages) ? linkedDeal.messages : [];
+                        await updateDoc(doc(db, 'deals', linkedDeal.id), {
+                          cancelRequestStatus: 'Pendente de Análise',
+                          cancelRequestedAt: nowIso,
+                          cancelRequestProtocol: protocol,
+                          chatViewedByAdmin: false,
+                          messages: [
+                            ...prevMsgs,
+                            {
+                              role: 'client',
+                              sender: customerInfo?.name || 'Cliente',
+                              text: `[Solicitação de Cancelamento ${protocol}] ${supportMessage.trim()}`,
+                              date: nowIso,
+                            },
+                          ],
+                        });
+                      } catch (chatErr) {
+                        console.warn('Aviso ao registrar pedido de cancelamento no chat:', chatErr?.message || chatErr);
+                      }
+                    }
+
                     // Se for relato de falha/erro, registra automaticamente no Monitor de Falhas da loja
                     if (supportCategory === 'Relatar Falha ou Erro') {
                       reportStoreIncident({
@@ -7386,7 +7537,7 @@ function App() {
                     try {
                       await addDoc(collection(db, 'admin_notifications'), {
                         type: supportCategory === 'Cancelamento / Reembolso' ? 'cancellation' : 'support',
-                        title: `${supportCategory === 'Cancelamento / Reembolso' ? 'Pedido de Cancelamento' : 'Novo Chamado'} ${protocol}`,
+                        title: `${supportCategory === 'Cancelamento / Reembolso' ? 'Solicitação de Cancelamento (Em Análise)' : 'Novo Chamado'} ${protocol}`,
                         body: `${customerInfo?.name || 'Cliente'}: ${supportMessage.trim().slice(0, 120)}`,
                         companyCnpj: storeCnpj,
                         dealId: linkedDeal?.id || '',
@@ -7395,62 +7546,42 @@ function App() {
                       });
                     } catch {}
 
-                    // Envia e-mail transacional anti-spam pelo servidor (Resend) para a loja + protocolo para o cliente
-                    try {
-                      const notifyResp = await fetch('/api/store/support-notify', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({
-                          ticketId: docRef.id,
-                          protocol,
-                          companyCnpj: storeCnpj,
-                          category: supportCategory,
-                          dealId: linkedDeal?.id || '',
-                          customerName: ticketPayload.customerName,
-                          customerEmail: ticketPayload.customerEmail,
-                          customerPhone: ticketPayload.customerPhone,
-                          message: ticketPayload.message,
-                          hasAttachment: Boolean(supportAttachment),
-                        }),
-                      });
-                      const notifyJson = await notifyResp.json().catch(() => ({}));
-                      // Fallback seguro via EmailJS apenas se RESEND_API_KEY ainda não foi configurada no Render
-                      if (notifyJson?.fallbackRequired) {
-                        const fallbackStoreEmail = notifyJson.storeEmailForFallback || users.find(u => u.companyCnpj === storeCnpj && (u.companyEmail || u.email))?.email || '';
-                        if (fallbackStoreEmail) {
-                          await emailjs.send(
-                            'service_n2k30o9',
-                            'template_tht2nks',
-                            {
-                              to_email: fallbackStoreEmail,
-                              subject: `[${supportCategory}] ${protocol} — ${ticketPayload.customerName}`,
-                              html_message: `<p><strong>Protocolo:</strong> ${protocol}</p><p><strong>Tipo:</strong> ${supportCategory}</p><p><strong>Cliente:</strong> ${ticketPayload.customerName} (${ticketPayload.customerEmail || 'sem e-mail'})</p>${linkedDeal ? `<p><strong>Pedido:</strong> #${linkedDeal.id.slice(-6)}</p>` : ''}<p><strong>Mensagem:</strong><br/>${ticketPayload.message}</p><p>Acesse adm.geste.app.br em <strong>Suporte e Falhas</strong> para responder.</p>`
-                            },
-                            { publicKey: 'mNLHg4WMPI_KmzA8c' }
-                          ).catch(() => {});
-                        }
-                        if (ticketPayload.customerEmail) {
-                          await emailjs.send(
-                            'service_n2k30o9',
-                            'template_tht2nks',
-                            {
-                              to_email: ticketPayload.customerEmail,
-                              subject: `Protocolo ${protocol} recebido — ${storeName}`,
-                              html_message: `<div style="font-family:Arial,sans-serif;color:#1f2937;max-width:560px;margin:0 auto;padding:20px;border:1px solid #e5e7eb;border-radius:10px;"><h2 style="color:#f97316;margin-top:0;">${storeName}</h2><p>Olá, <strong>${ticketPayload.customerName}</strong>.</p><p>Recebemos sua solicitação (<strong>${protocol}</strong> — ${supportCategory}) e ela já foi encaminhada diretamente para a equipe da <strong>${storeName}</strong>.</p><p>Você pode acompanhar a resposta em <strong>Suporte → Meus Chamados</strong> na sua conta.</p></div>`
-                            },
-                            { publicKey: 'mNLHg4WMPI_KmzA8c' }
-                          ).catch(() => {});
-                        }
+                    // Envia e-mail para a loja somente se o cliente optar por mandar cópia por e-mail
+                    if (sendSupportCopyByEmail) {
+                      try {
+                        await fetch('/api/store/support-notify', {
+                          method: 'POST',
+                          headers: { 'Content-Type': 'application/json' },
+                          body: JSON.stringify({
+                            ticketId: docRef.id,
+                            protocol,
+                            companyCnpj: storeCnpj,
+                            category: supportCategory,
+                            dealId: linkedDeal?.id || '',
+                            customerName: ticketPayload.customerName,
+                            customerEmail: ticketPayload.customerEmail,
+                            customerPhone: ticketPayload.customerPhone,
+                            message: ticketPayload.message,
+                            hasAttachment: Boolean(supportAttachment),
+                          }),
+                        });
+                      } catch (notifyErr) {
+                        console.warn('Aviso notificação de suporte:', notifyErr?.message || notifyErr);
                       }
-                    } catch (notifyErr) {
-                      console.warn('Aviso notificação de suporte:', notifyErr?.message || notifyErr);
                     }
 
-                    alert(`Chamado ${protocol} registrado com sucesso e encaminhado diretamente para ${storeName}! Você pode acompanhar a resposta em "Meus Chamados".`);
+                    const wasCancelWithDeal = supportCategory === 'Cancelamento / Reembolso' && linkedDeal;
                     setSupportAttachment(null);
                     setSupportMessage('');
                     setSupportOrderId('');
-                    setSupportModalTab('meus');
+                    if (wasCancelWithDeal) {
+                      setShowSupportModal(false);
+                      alert(`Solicitação ${protocol} enviada para análise de ${storeName}!\n\nA mensagem também foi aberta no Chat do Pedido para você conversar com a equipe. A loja verificará o pedido e dará uma resposta antes de aprovar qualquer cancelamento ou reembolso.`);
+                      setInternalChat({ dealId: linkedDeal.id, msg: '' });
+                    } else {
+                      alert(`Chamado ${protocol} registrado com sucesso e encaminhado diretamente para ${storeName}!`);
+                      setSupportModalTab('meus');
+                    }
                   } catch (err) {
                     console.error('Erro ao registrar chamado:', err);
                     reportStoreIncident({
@@ -7499,10 +7630,20 @@ function App() {
                   )}
 
                   {supportCategory === 'Cancelamento / Reembolso' && (
-                    <div style={{ background: '#fef2f2', border: '1px solid #fecaca', borderRadius: '10px', padding: '0.75rem 0.9rem', marginBottom: '1rem', fontSize: '0.8rem', color: '#991b1b', lineHeight: 1.45 }}>
-                      Sua solicitação de cancelamento será enviada diretamente para <strong>{activeStoreCompany?.name || 'a loja'}</strong>. Assim que aprovada, o estorno (quando pago online) e a confirmação serão enviados para o seu e-mail e aparecerão aqui.
+                    <div style={{ background: '#fffbeb', border: '1px solid #fde68a', borderRadius: '10px', padding: '0.75rem 0.9rem', marginBottom: '1rem', fontSize: '0.8rem', color: '#92400e', lineHeight: 1.45 }}>
+                      <strong>Atenção:</strong> o cancelamento e o reembolso <strong>não são automáticos</strong>. Ao enviar, sua solicitação abrirá conversa no <strong>Chat do Pedido</strong> para a equipe da <strong>{activeStoreCompany?.name || 'loja'}</strong> analisar, conversar com você e confirmar a aprovação.
                     </div>
                   )}
+
+                  <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', marginBottom: '0.85rem', fontSize: '0.82rem', color: '#334155', cursor: 'pointer' }}>
+                    <input
+                      type="checkbox"
+                      checked={sendSupportCopyByEmail}
+                      onChange={(e) => setSendSupportCopyByEmail(e.target.checked)}
+                      style={{ width: '16px', height: '16px' }}
+                    />
+                    <span>Enviar também uma cópia por e-mail para a loja</span>
+                  </label>
 
                   <div className="form-group" style={{ marginBottom: '1.1rem' }}>
                     <label style={{ display: 'block', marginBottom: '0.4rem', fontWeight: 700, fontSize: '0.86rem' }}>Descreva sua solicitação</label>

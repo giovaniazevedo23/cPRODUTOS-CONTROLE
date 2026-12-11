@@ -1642,12 +1642,16 @@ app.post('/api/store/support-notify', async (req, res) => {
   }
 });
 
-// Cancelamento oficial de pedido com Estorno Automático no Mercado Pago + Devolução ao Estoque
+// Cancelamento oficial de pedido — EXIGE análise e resposta manual da loja (estorno MP só se marcado explicitamente!)
 app.post('/api/admin/cancel-deal', async (req, res) => {
   try {
-    const { dealId, companyCnpj, reason, ticketId, refundMercadoPago = true } = req.body || {};
+    const { dealId, companyCnpj, reason, approvalResponse, ticketId, refundMercadoPago = false } = req.body || {};
     if (!dealId) {
       return res.status(400).json({ ok: false, error: 'ID do pedido é obrigatório.' });
+    }
+    const cleanApprovalResponse = String(approvalResponse || '').trim().slice(0, 1000);
+    if (!cleanApprovalResponse) {
+      return res.status(400).json({ ok: false, error: 'Escreva uma resposta/parecer oficial para o cliente antes de aprovar o cancelamento.' });
     }
 
     const staff = await verifyStoreStaffRequest(req, companyCnpj);
@@ -1663,15 +1667,15 @@ app.post('/api/admin/cancel-deal', async (req, res) => {
       return res.status(403).json({ ok: false, error: 'Este pedido pertence a outra empresa.' });
     }
 
-    const cleanReason = String(reason || 'Cancelamento aprovado pela loja').trim().slice(0, 500);
+    const cleanReason = String(reason || cleanApprovalResponse).trim().slice(0, 500);
     const nowIso = new Date().toISOString();
-    let refundStatus = deal.refundStatus || 'not_applicable';
+    let refundStatus = deal.refundStatus || 'manual';
     let refundId = deal.refundId || '';
-    let refundMessage = 'Pedido sem pagamento online vinculado ao Mercado Pago (estorno não necessário ou manual).';
+    let refundMessage = 'Cancelamento aprovado pela loja. Reembolso será tratado/confirmado diretamente pela equipe da loja.';
 
-    // 1) Estorno automático no Mercado Pago quando houver mpPaymentId e a loja optar por estornar
+    // 1) Estorno no Mercado Pago SOMENTE se a loja marcou explicitamente refundMercadoPago === true
     const mpPaymentId = String(deal.mpPaymentId || '').trim();
-    if (mpPaymentId && refundMercadoPago !== false && refundStatus !== 'refunded') {
+    if (mpPaymentId && refundMercadoPago === true && refundStatus !== 'refunded') {
       const { token: mpToken } = await resolveStoreMpToken(staff.formattedCnpj, 'store_sale');
       if (!mpToken) {
         await logSystemIncidentServer({
@@ -1775,25 +1779,39 @@ app.post('/api/admin/cancel-deal', async (req, res) => {
       }
     }
 
-    // 3) Atualiza o pedido como Cancelado
+    // 3) Atualiza o pedido como Cancelado e registra a resposta oficial no Chat do Pedido
     const prevTracking = Array.isArray(deal.tracking) ? deal.tracking : [];
     const nextTracking = [
       ...prevTracking,
       {
         date: nowIso,
-        msg: `Pedido cancelado pela loja. Motivo: ${cleanReason}. ${refundStatus === 'refunded' ? 'Estorno realizado no Mercado Pago.' : ''}`.trim(),
+        msg: `Cancelamento aprovado pela loja. Resposta: ${cleanApprovalResponse}`,
+      },
+    ];
+    const prevMessages = Array.isArray(deal.messages) ? deal.messages : [];
+    const nextMessages = [
+      ...prevMessages,
+      {
+        role: 'admin',
+        sender: staff.staffName,
+        text: `[Cancelamento Aprovado] ${cleanApprovalResponse} (${refundMessage})`,
+        date: nowIso,
       },
     ];
     await dealRef.update({
       status: 'Perdido',
       shippingStatus: 'Cancelado',
+      cancelRequestStatus: 'Aprovado',
       cancelledAt: nowIso,
       cancelledBy: staff.staffEmail,
       cancelReason: cleanReason,
+      cancelApprovalResponse: cleanApprovalResponse,
       refundStatus,
       refundId,
       stockRestoredOnCancel: true,
       tracking: nextTracking,
+      messages: nextMessages,
+      clientRead: false,
     });
 
     // 4) Se houver chamado de suporte vinculado, marca como Resolvido com a resposta oficial
@@ -1867,6 +1885,303 @@ app.post('/api/admin/cancel-deal', async (req, res) => {
   } catch (err) {
     console.error('Erro /api/admin/cancel-deal:', err);
     return res.status(err.statusCode || 500).json({ ok: false, error: err?.message || 'Erro ao cancelar pedido.' });
+  }
+});
+
+// Recusar solicitação de cancelamento (mantém pedido ativo, responde no Chat do Pedido e avisa o cliente por e-mail)
+app.post('/api/admin/reject-cancel', async (req, res) => {
+  try {
+    const { dealId, companyCnpj, ticketId, responseMessage } = req.body || {};
+    const cleanResp = String(responseMessage || '').trim().slice(0, 1000);
+    if (!dealId || !cleanResp) {
+      return res.status(400).json({ ok: false, error: 'Informe o pedido e a justificativa para o cliente.' });
+    }
+    const staff = await verifyStoreStaffRequest(req, companyCnpj);
+    const dealRef = firebaseAdminDb.collection('deals').doc(String(dealId));
+    const dealSnap = await dealRef.get();
+    if (!dealSnap.exists) {
+      return res.status(404).json({ ok: false, error: 'Pedido não encontrado.' });
+    }
+    const deal = dealSnap.data() || {};
+    const nowIso = new Date().toISOString();
+    const prevMessages = Array.isArray(deal.messages) ? deal.messages : [];
+    await dealRef.update({
+      cancelRequestStatus: 'Recusado',
+      cancelRejectionReason: cleanResp,
+      messages: [
+        ...prevMessages,
+        {
+          role: 'admin',
+          sender: staff.staffName,
+          text: `[Solicitação de Cancelamento Recusada] ${cleanResp}`,
+          date: nowIso,
+        },
+      ],
+      clientRead: false,
+    });
+
+    if (ticketId) {
+      try {
+        const ticketRef = firebaseAdminDb.collection('support_tickets').doc(String(ticketId));
+        const ticketSnap = await ticketRef.get();
+        if (ticketSnap.exists) {
+          const prevReplies = Array.isArray(ticketSnap.data()?.replies) ? ticketSnap.data().replies : [];
+          await ticketRef.update({
+            status: 'Resolvido',
+            resolvedAt: nowIso,
+            resolvedBy: staff.staffEmail,
+            updatedAt: nowIso,
+            replies: [
+              ...prevReplies,
+              {
+                sender: 'loja',
+                authorName: staff.staffName,
+                message: `Solicitação de cancelamento analisada e não aprovada. Justificativa da loja: ${cleanResp}`,
+                createdAt: nowIso,
+              },
+            ],
+          });
+        }
+      } catch {}
+    }
+
+    if (deal.customerEmail) {
+      const { storeName, storeEmail } = await resolveStoreContactInfo(staff.formattedCnpj);
+      const html = `
+        <div style="font-family: Arial, Helvetica, sans-serif; color: #1f2937; max-width: 580px; margin: 0 auto; background: #ffffff; border: 1px solid #e5e7eb; border-radius: 10px; overflow: hidden;">
+          <div style="background: #f97316; padding: 18px 24px; color: #ffffff;">
+            <strong style="font-size: 18px;">${storeName}</strong>
+            <div style="font-size: 13px; opacity: 0.95; margin-top: 2px;">Retorno sobre cancelamento do Pedido #${String(dealId).slice(-6)}</div>
+          </div>
+          <div style="padding: 22px 24px; font-size: 14px; line-height: 1.6;">
+            <p style="margin: 0 0 12px;">Olá, <strong>${deal.client || 'Cliente'}</strong>.</p>
+            <p style="margin: 0 0 12px;">Nossa equipe analisou sua solicitação de cancelamento para o pedido <strong>#${String(dealId).slice(-6)}</strong> e deixou o seguinte retorno:</p>
+            <div style="background: #f8fafc; border-left: 3px solid #f97316; padding: 12px 14px; border-radius: 4px; margin-bottom: 16px;">
+              ${cleanResp.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')}
+            </div>
+            <p style="margin: 0; font-size: 13px; color: #64748b;">Caso queira continuar a conversa, utilize o <strong>Chat do Pedido</strong> na sua conta ou responda a este e-mail.</p>
+          </div>
+        </div>
+      `;
+      await sendTransactionalEmail({
+        to: deal.customerEmail,
+        subject: `Retorno sobre cancelamento do Pedido #${String(dealId).slice(-6)} — ${storeName}`,
+        html,
+        replyTo: storeEmail || undefined,
+        fromName: storeName,
+        companyCnpj: staff.formattedCnpj,
+      });
+    }
+
+    return res.json({ ok: true, dealId: String(dealId), cancelRequestStatus: 'Recusado' });
+  } catch (err) {
+    console.error('Erro /api/admin/reject-cancel:', err);
+    return res.status(err.statusCode || 500).json({ ok: false, error: err?.message || 'Erro ao recusar cancelamento.' });
+  }
+});
+
+// =========================================================================
+// CALCULADORA REAL DE FRETE POR DISTÂNCIA (CEP ORIGEM → CEP DESTINO EM KM)
+// =========================================================================
+const cepGeoCache = new Map();
+
+async function lookupCepWithCoords(rawCep) {
+  const cep = String(rawCep || '').replace(/\D/g, '');
+  if (cep.length !== 8) return null;
+  const cached = cepGeoCache.get(cep);
+  if (cached && cached.expiresAt > Date.now()) return cached.data;
+
+  let info = { cep, street: '', neighborhood: '', city: '', state: '', lat: null, lon: null };
+
+  // 1) BrasilAPI v2 (retorna endereço e frequentemente coordenadas diretas!)
+  try {
+    const r = await fetch(`https://brasilapi.com.br/api/cep/v2/${cep}`, { signal: AbortSignal.timeout(4500) });
+    if (r.ok) {
+      const j = await r.json();
+      info.street = j.street || '';
+      info.neighborhood = j.neighborhood || '';
+      info.city = j.city || '';
+      info.state = j.state || '';
+      const lon = Number(j.location?.coordinates?.longitude);
+      const lat = Number(j.location?.coordinates?.latitude);
+      if (Number.isFinite(lat) && Number.isFinite(lon) && lat !== 0 && lon !== 0) {
+        info.lat = lat;
+        info.lon = lon;
+      }
+    }
+  } catch {}
+
+  // 2) Fallback ViaCEP caso BrasilAPI não retorne endereço
+  if (!info.city) {
+    try {
+      const r = await fetch(`https://viacep.com.br/ws/${cep}/json/`, { signal: AbortSignal.timeout(4500) });
+      if (r.ok) {
+        const j = await r.json();
+        if (!j.erro) {
+          info.street = j.logradouro || '';
+          info.neighborhood = j.bairro || '';
+          info.city = j.localidade || '';
+          info.state = j.uf || '';
+        }
+      }
+    } catch {}
+  }
+
+  if (!info.city) return null;
+
+  // 3) Se ainda não tiver lat/lon, geocodifica pelo endereço no OpenStreetMap Nominatim
+  if (info.lat === null || info.lon === null) {
+    const queries = [
+      [info.street, info.neighborhood, info.city, info.state, 'Brasil'].filter(Boolean).join(', '),
+      [info.neighborhood, info.city, info.state, 'Brasil'].filter(Boolean).join(', '),
+      [info.city, info.state, 'Brasil'].filter(Boolean).join(', '),
+    ];
+    for (const q of queries) {
+      if (!q) continue;
+      try {
+        const nr = await fetch(
+          `https://nominatim.openstreetmap.org/search?format=json&limit=1&countrycodes=br&q=${encodeURIComponent(q)}`,
+          {
+            headers: { 'User-Agent': 'GESTE-Frete-Calculator/1.0 (suporte@geste.app.br)' },
+            signal: AbortSignal.timeout(4500),
+          }
+        );
+        if (nr.ok) {
+          const arr = await nr.json();
+          if (Array.isArray(arr) && arr[0]) {
+            const lat = Number(arr[0].lat);
+            const lon = Number(arr[0].lon);
+            if (Number.isFinite(lat) && Number.isFinite(lon)) {
+              info.lat = lat;
+              info.lon = lon;
+              break;
+            }
+          }
+        }
+      } catch {}
+    }
+  }
+
+  cepGeoCache.set(cep, { data: info, expiresAt: Date.now() + 24 * 60 * 60 * 1000 });
+  return info;
+}
+
+function haversineRoadKm(lat1, lon1, lat2, lon2) {
+  const toRad = (deg) => (deg * Math.PI) / 180;
+  const R = 6371;
+  const dLat = toRad(lat2 - lat1);
+  const dLon = toRad(lon2 - lon1);
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) * Math.sin(dLon / 2);
+  const straightKm = R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  // Fator viário urbano de 1.25x para aproximar a quilometragem real por ruas/estradas
+  return Math.max(0.5, Number((straightKm * 1.25).toFixed(1)));
+}
+
+app.post('/api/shipping/calculate', async (req, res) => {
+  try {
+    const { companyCnpj, destinationZip, subtotal = 0, allFreeShipping = false } = req.body || {};
+    const destDigits = String(destinationZip || '').replace(/\D/g, '');
+    if (destDigits.length !== 8) {
+      return res.status(400).json({ ok: false, error: 'Informe um CEP válido com 8 dígitos.' });
+    }
+
+    // Busca configurações de frete da loja no Firestore
+    let storeCfg = {
+      storeZip: '64000020',
+      shippingBaseFee: 6,
+      shippingPricePerKm: 1.5,
+      shippingMaxKm: 30,
+      freeShippingAbove: 250,
+      allowDelivery: true,
+      allowPickup: true,
+      name: 'Loja',
+    };
+    const cnpjDigits = String(companyCnpj || '').replace(/\D/g, '');
+    if (firebaseAdminDb) {
+      try {
+        const compSnap = await firebaseAdminDb.collection('companies').get();
+        const found = compSnap.docs.find((d) => {
+          const data = d.data() || {};
+          return !cnpjDigits || String(data.cnpj || d.id).replace(/\D/g, '') === cnpjDigits;
+        });
+        if (found) {
+          const data = found.data() || {};
+          storeCfg = {
+            storeZip: String(data.storeZip || '64000020').replace(/\D/g, ''),
+            shippingBaseFee: Number(data.shippingBaseFee ?? 6),
+            shippingPricePerKm: Number(data.shippingPricePerKm ?? 1.5),
+            shippingMaxKm: Number(data.shippingMaxKm ?? 30),
+            freeShippingAbove: Number(data.freeShippingAbove ?? 250),
+            allowDelivery: data.allowDelivery !== false,
+            allowPickup: data.allowPickup !== false,
+            name: data.name || 'Loja',
+          };
+        }
+      } catch {}
+    }
+
+    if (!storeCfg.allowDelivery) {
+      return res.json({
+        ok: true,
+        withinRadius: false,
+        pickupOnly: true,
+        shippingCost: 0,
+        message: `${storeCfg.name} opera somente com Retirada Gratuita na Loja.`,
+      });
+    }
+
+    const [originInfo, destInfo] = await Promise.all([
+      lookupCepWithCoords(storeCfg.storeZip),
+      lookupCepWithCoords(destDigits),
+    ]);
+
+    if (!destInfo) {
+      return res.status(404).json({ ok: false, error: 'CEP de destino não encontrado. Confira os 8 dígitos.' });
+    }
+
+    let distanceKm = null;
+    if (originInfo?.lat !== null && originInfo?.lon !== null && destInfo.lat !== null && destInfo.lon !== null) {
+      distanceKm = destDigits === storeCfg.storeZip ? 0.5 : haversineRoadKm(originInfo.lat, originInfo.lon, destInfo.lat, destInfo.lon);
+    }
+
+    const sameCity = originInfo && originInfo.city.toLowerCase() === destInfo.city.toLowerCase() && originInfo.state.toLowerCase() === destInfo.state.toLowerCase();
+    const numericSubtotal = Number(subtotal || 0);
+    const qualifiesFree = Boolean(allFreeShipping) || (storeCfg.freeShippingAbove > 0 && numericSubtotal >= storeCfg.freeShippingAbove);
+
+    if (distanceKm !== null && storeCfg.shippingMaxKm > 0 && distanceKm > storeCfg.shippingMaxKm) {
+      return res.json({
+        ok: true,
+        withinRadius: false,
+        distanceKm,
+        maxKm: storeCfg.shippingMaxKm,
+        shippingCost: null,
+        destination: `${destInfo.neighborhood ? `${destInfo.neighborhood}, ` : ''}${destInfo.city} - ${destInfo.state}`,
+        message: `Distância estimada de ${distanceKm} km (acima do raio de ${storeCfg.shippingMaxKm} km da loja). Você pode optar por Retirada na Loja (Grátis) ou combinar o envio pelo chat.`,
+      });
+    }
+
+    const effectiveKm = distanceKm !== null ? distanceKm : (sameCity ? 5 : 15);
+    const rawCost = Number((storeCfg.shippingBaseFee + effectiveKm * storeCfg.shippingPricePerKm).toFixed(2));
+    const finalCost = qualifiesFree ? 0 : rawCost;
+
+    return res.json({
+      ok: true,
+      withinRadius: true,
+      distanceKm: effectiveKm,
+      maxKm: storeCfg.shippingMaxKm,
+      shippingCost: finalCost,
+      freeShippingApplied: qualifiesFree,
+      destination: `${destInfo.neighborhood ? `${destInfo.neighborhood}, ` : ''}${destInfo.city} - ${destInfo.state}`,
+      estimatedText: effectiveKm <= 10 ? 'Entrega rápida (mesmo dia ou 1 dia útil)' : 'Entrega em 1 a 2 dias úteis',
+      message: qualifiesFree
+        ? `Frete Grátis para ${destInfo.neighborhood ? `${destInfo.neighborhood}, ` : ''}${destInfo.city} (${effectiveKm} km)`
+        : `Distância aproximada: ${effectiveKm} km · Frete: R$ ${finalCost.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`,
+    });
+  } catch (err) {
+    console.error('Erro /api/shipping/calculate:', err);
+    return res.status(500).json({ ok: false, error: 'Não foi possível calcular o frete agora. Tente novamente.' });
   }
 });
 
