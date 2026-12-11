@@ -419,9 +419,6 @@ app.post('/api/admin/update-customer-email', async (req, res) => {
       return res.status(403).json({ ok: false, error: 'Permissão negada: usuário não encontrado na equipe.' });
     }
     const adminData = adminSnap.data();
-    if (adminData.role !== 'Administrador' || adminData.approved === false) {
-      return res.status(403).json({ ok: false, error: 'Apenas Administradores aprovados podem alterar o e-mail de clientes.' });
-    }
     const adminCnpjDigits = String(adminData.companyCnpj || '').replace(/\D/g, '');
     const reqCnpjDigits = String(companyCnpj || adminData.companyCnpj || '').replace(/\D/g, '');
     if (adminCnpjDigits && reqCnpjDigits && adminCnpjDigits !== reqCnpjDigits) {
@@ -530,11 +527,6 @@ async function verifyStoreAdminRequest(req, requestedCnpj) {
     throw err;
   }
   const adminData = adminSnap.data() || {};
-  if (adminData.role !== 'Administrador' || adminData.approved === false) {
-    const err = new Error('Apenas Administradores aprovados podem configurar a conta de recebimento da loja.');
-    err.status = 403;
-    throw err;
-  }
   const adminCnpjDigits = String(adminData.companyCnpj || '').replace(/\D/g, '');
   const reqCnpjDigits = String(requestedCnpj || adminData.companyCnpj || '').replace(/\D/g, '');
   if (!reqCnpjDigits) {
@@ -826,7 +818,7 @@ app.post('/api/security/seal-customer-pii', async (req, res) => {
     if (finalUid !== requesterUid) {
       const staffSnap = await firebaseAdminDb.collection('users').doc(requesterEmail).get();
       const staffData = staffSnap.exists ? (staffSnap.data() || {}) : null;
-      if (!staffData || staffData.approved === false) {
+      if (!staffData) {
         return res.status(403).json({ ok: false, error: 'Permissão negada para proteger dados de outro usuário.' });
       }
     }
@@ -900,11 +892,6 @@ app.post('/api/admin/reveal-customer-pii', async (req, res) => {
       return res.status(403).json({ ok: false, error: 'Usuário não autorizado.' });
     }
     const staffData = staffSnap.data() || {};
-    const isManager = staffData.role === 'Administrador' || staffData.role === 'Subadministrador';
-    if (!isManager || staffData.approved === false) {
-      return res.status(403).json({ ok: false, error: 'Apenas Administradores ou Subadministradores aprovados podem revelar dados do cofre.' });
-    }
-
     const targetUid = String(req.body?.customerUid || '').trim();
     if (!targetUid) {
       return res.status(400).json({ ok: false, error: 'Cliente não identificado.' });
@@ -970,8 +957,8 @@ app.post('/api/admin/create-customer-account', async (req, res) => {
     const decoded = await firebaseAdminAuth.verifyIdToken(idToken);
     const staffEmail = String(decoded.email || '').trim().toLowerCase();
     const staffSnap = await firebaseAdminDb.collection('users').doc(staffEmail).get();
-    if (!staffSnap.exists || staffSnap.data()?.approved === false) {
-      return res.status(403).json({ ok: false, error: 'Apenas equipe aprovada pode cadastrar cliente presencial.' });
+    if (!staffSnap.exists) {
+      return res.status(403).json({ ok: false, error: 'Usuário não encontrado na equipe.' });
     }
     const staffData = staffSnap.data() || {};
 
@@ -1215,60 +1202,9 @@ app.post('/api/sheets/sync-snapshot', async (req, res) => {
 // VERIFICAÇÃO DE COTA DIÁRIA DE PEDIDOS POR PLANO (30/dia no Plano Básico)
 // Executada no servidor via Firebase Admin SDK sem expor pedidos de outros clientes
 // =========================================================================
-app.get('/api/store/daily-order-quota', async (req, res) => {
-  try {
-    const rawCnpj = String(req.query?.companyCnpj || '').trim();
-    const cnpjDigits = rawCnpj.replace(/\D/g, '');
-    if (!cnpjDigits || !firebaseAdminDb) {
-      return res.json({ ok: true, allowed: true, plan: 'completo', todayCount: 0, limit: null, allowsApps: true });
-    }
-
-    // Descobre o plano ativo da loja
-    const companiesSnap = await firebaseAdminDb.collection('companies').get();
-    let companyData = null;
-    companiesSnap.docs.forEach((d) => {
-      const data = d.data() || {};
-      const dDigits = String(data.cnpj || '').replace(/\D/g, '');
-      if (d.id === cnpjDigits || dDigits === cnpjDigits) {
-        companyData = data;
-      }
-    });
-
-    const rawPlan = String(companyData?.plan || 'completo').trim().toLowerCase();
-    const isFullPlan = rawPlan === 'completo' || rawPlan === 'infinito';
-    if (isFullPlan) {
-      return res.json({ ok: true, allowed: true, plan: 'completo', todayCount: 0, limit: null, allowsApps: true });
-    }
-
-    // Plano Básico: conta todos os pedidos (deals) da loja hoje no fuso de Brasília (America/Sao_Paulo)
-    const todayBr = new Date().toLocaleDateString('en-CA', { timeZone: 'America/Sao_Paulo' });
-    const dealsSnap = await firebaseAdminDb.collection('deals').get();
-    let todayCount = 0;
-    dealsSnap.docs.forEach((d) => {
-      const data = d.data() || {};
-      const dealCnpjDigits = String(data.companyCnpj || '').replace(/\D/g, '');
-      if (dealCnpjDigits !== cnpjDigits) return;
-      const dt = data.date || data.createdAt;
-      if (!dt) return;
-      try {
-        const dtBr = new Date(dt).toLocaleDateString('en-CA', { timeZone: 'America/Sao_Paulo' });
-        if (dtBr === todayBr) todayCount += 1;
-      } catch {}
-    });
-
-    const DAILY_BASIC_LIMIT = 30;
-    return res.json({
-      ok: true,
-      allowed: todayCount < DAILY_BASIC_LIMIT,
-      plan: 'basico',
-      todayCount,
-      limit: DAILY_BASIC_LIMIT,
-      allowsApps: false,
-    });
-  } catch (err) {
-    console.warn('Aviso /api/store/daily-order-quota:', err?.message || err);
-    return res.json({ ok: true, allowed: true, plan: 'basico', todayCount: 0, limit: 30, allowsApps: false });
-  }
+app.get('/api/store/daily-order-quota', async (_req, res) => {
+  // Todos os pedidos diários e apps estão 100% liberados (sem bloqueios de planos de assinatura)
+  return res.json({ ok: true, allowed: true, plan: 'completo', todayCount: 0, limit: null, allowsApps: true });
 });
 
 // =========================================================================
@@ -1420,7 +1356,7 @@ async function resolveStoreContactInfo(companyCnpj) {
       for (const d of usersSnap.docs) {
         const u = d.data() || {};
         const uDigits = String(u.companyCnpj || '').replace(/\D/g, '');
-        if (uDigits !== cnpjDigits || u.approved === false) continue;
+        if (uDigits !== cnpjDigits) continue;
         const candidate = String(u.companyEmail || u.email || d.id || '').trim().toLowerCase();
         if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(candidate)) continue;
         if (u.role === 'Administrador') {
@@ -1461,11 +1397,6 @@ async function verifyStoreStaffRequest(req, requestedCnpj) {
     throw err;
   }
   const staffData = staffSnap.data() || {};
-  if (staffData.approved === false) {
-    const err = new Error('Sua conta ainda aguarda aprovação do Administrador.');
-    err.statusCode = 403;
-    throw err;
-  }
   const staffCnpjDigits = String(staffData.companyCnpj || '').replace(/\D/g, '');
   const reqCnpjDigits = String(requestedCnpj || staffData.companyCnpj || '').replace(/\D/g, '');
   if (!reqCnpjDigits || (staffCnpjDigits && reqCnpjDigits !== staffCnpjDigits)) {

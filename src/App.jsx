@@ -3787,7 +3787,7 @@ function App() {
   const activeStorePlanRaw = String(
     (companies.find(c => (c.cnpj || '').replace(/\D/g, '') === String(customerInfo?.cnpj || '').replace(/\D/g, ''))?.plan) || 'completo'
   ).toLowerCase();
-  const storePlanAllowsApps = activeStorePlanRaw === 'completo' || activeStorePlanRaw === 'infinito';
+  const storePlanAllowsApps = true;
 
   return (
     <div className={`loja-root-shell ${insideApp ? 'is-android-app' : ''}`}>
