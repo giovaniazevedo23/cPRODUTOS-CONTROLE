@@ -412,6 +412,11 @@ function App() {
   const [couponInput, setCouponInput] = useState('');
   const [appliedCoupon, setAppliedCoupon] = useState(null);
   const [selectedSalesperson, setSelectedSalesperson] = useState('');
+  const [productQuestions, setProductQuestions] = useState([]);
+  const [newProductQuestion, setNewProductQuestion] = useState('');
+  const [isPostingQuestion, setIsPostingQuestion] = useState(false);
+  const [fulfillmentType, setFulfillmentType] = useState('entrega'); // 'entrega' | 'retirada'
+  const [selectedPickupUnit, setSelectedPickupUnit] = useState('');
   const [showReviewModal, setShowReviewModal] = useState(false);
   const [showSuccessModal, setShowSuccessModal] = useState(false);
   const [showSupportModal, setShowSupportModal] = useState(false);
@@ -868,7 +873,20 @@ function App() {
         )
       : () => {};
 
-    return () => { unsubItems(); unsubComp(); unsubDeals(); unsubUsers(); unsubReviews(); unsubProductReviews(); unsubCoupons(); unsubNotifications(); unsubOsUid(); unsubOsEmail(); unsubTicketsUid(); unsubTicketsEmail(); };
+    // Perguntas e Respostas nos anúncios dos produtos (estilo Mercado Livre)
+    const unsubProductQuestions = onSnapshot(
+      collection(db, 'product_questions'),
+      (snap) => {
+        const list = snap.docs
+          .map(d => ({ id: d.id, ...d.data() }))
+          .filter(q => !currentStoreCnpjDigits || !q.companyCnpj || String(q.companyCnpj).replace(/\D/g, '') === currentStoreCnpjDigits)
+          .sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0));
+        setProductQuestions(list);
+      },
+      (err) => console.warn('Aviso ao ouvir product_questions:', err?.code || err)
+    );
+
+    return () => { unsubItems(); unsubComp(); unsubDeals(); unsubUsers(); unsubReviews(); unsubProductReviews(); unsubCoupons(); unsubNotifications(); unsubOsUid(); unsubOsEmail(); unsubTicketsUid(); unsubTicketsEmail(); unsubProductQuestions(); };
   }, [customerInfo, authReadyState.resolved, authReadyState.uid]);
 
   // Envio de e-mail transacional anti-spam (prioriza Resend autenticado no servidor, com fallback seguro EmailJS)
@@ -2134,8 +2152,12 @@ function App() {
       }
     }
 
+    const storeAllowsDelivery = activeStoreCompany?.allowDelivery !== false;
+    const storeAllowsPickup = activeStoreCompany?.allowPickup !== false;
+    const isPickupOrder = (!storeAllowsDelivery && storeAllowsPickup) || (storeAllowsPickup && fulfillmentType === 'retirada');
+
     const hasCpf = !!(customerInfo?.cpfEncrypted || customerInfo?.cpfMasked || (customerInfo?.cpf && customerInfo.cpf.replace(/\D/g, '').length === 11));
-    const hasAddress = !!(customerInfo?.zip && customerInfo?.address && customerInfo?.city && customerInfo?.state);
+    const hasAddress = isPickupOrder || !!(customerInfo?.zip && customerInfo?.address && customerInfo?.city && customerInfo?.state);
 
     if (!hasCpf || !hasAddress) {
       setCheckoutForm({
@@ -2166,7 +2188,10 @@ function App() {
         return;
       }
     }
-    if (!checkoutForm.zip || !checkoutForm.address || !checkoutForm.city || !checkoutForm.state) {
+    const storeAllowsDeliveryNow = activeStoreCompany?.allowDelivery !== false;
+    const storeAllowsPickupNow = activeStoreCompany?.allowPickup !== false;
+    const isPickupNow = (!storeAllowsDeliveryNow && storeAllowsPickupNow) || (storeAllowsPickupNow && fulfillmentType === 'retirada');
+    if (!isPickupNow && (!checkoutForm.zip || !checkoutForm.address || !checkoutForm.city || !checkoutForm.state)) {
       alert('Preencha CEP, endereço, cidade e estado para a entrega.');
       return;
     }
@@ -2358,15 +2383,12 @@ function App() {
 
   const confirmAddToCart = () => {
     if (!purchaseItem) return;
-    if (!selectedSalesperson) {
-      alert("Por favor, selecione quem lhe atendeu.");
-      return;
-    }
-    const existing = cart.find(c => c.sku === purchaseItem.sku && c.salesperson === selectedSalesperson);
+    const sellerLabel = selectedSalesperson || 'Loja Online';
+    const existing = cart.find(c => c.sku === purchaseItem.sku);
     if (existing) {
-      setCart(cart.map(c => (c.sku === purchaseItem.sku && c.salesperson === selectedSalesperson) ? { ...c, cartQuantity: c.cartQuantity + purchaseQuantity } : c));
+      setCart(cart.map(c => c.sku === purchaseItem.sku ? { ...c, cartQuantity: Math.min(Number(purchaseItem.quantity || 99), c.cartQuantity + purchaseQuantity) } : c));
     } else {
-      setCart([...cart, { ...purchaseItem, cartQuantity: purchaseQuantity, salesperson: selectedSalesperson }]);
+      setCart([...cart, { ...purchaseItem, cartQuantity: purchaseQuantity, salesperson: sellerLabel }]);
     }
     setPurchaseItem(null);
     setIsCartOpen(true);
@@ -2437,11 +2459,12 @@ function App() {
       const fullAddr = chosenUnitObj?.address || (clientOsForm.address || '').trim() ||
         [customerInfo.address, customerInfo.neighborhood, customerInfo.city, customerInfo.state, customerInfo.zip].filter(Boolean).join(', ');
 
+      const normalizedStoreCnpj = activeStoreCompany?.cnpj || customerInfo.cnpj || '';
       const osDoc = stripUndefined({
         id: osId,
         osNumber,
         queueTicket,
-        companyCnpj: customerInfo.cnpj || '',
+        companyCnpj: normalizedStoreCnpj,
         origin: 'Loja Online',
         status: 'Agendada',
         paymentMethod: 'Pagamento na Hora (Agendamento)',
@@ -2478,7 +2501,7 @@ function App() {
           type: 'sale',
           title: `Novo Serviço ${osNumber} (Senha ${queueTicket})`,
           body: `${customerInfo.name || 'Cliente'} agendou "${svcName}"${chosenUnit ? ` na unidade ${chosenUnit}` : ''} para ${schedStr}.`,
-          companyCnpj: customerInfo.cnpj || '',
+          companyCnpj: normalizedStoreCnpj,
           osNumber,
           createdAt: nowIso,
           createdAtMs: Date.now(),
@@ -2572,14 +2595,26 @@ function App() {
     const finalSchedTime = override?.scheduledTime || serviceScheduleTime || '';
     const finalSchedNotes = (override?.serviceNotes !== undefined ? override.serviceNotes : serviceScheduleNotes || '').trim();
 
+    const storeAllowsDeliveryFinal = activeStoreCompany?.allowDelivery !== false;
+    const storeAllowsPickupFinal = activeStoreCompany?.allowPickup !== false;
+    const isPickupFinal = (!storeAllowsDeliveryFinal && storeAllowsPickupFinal) || (storeAllowsPickupFinal && fulfillmentType === 'retirada');
+    const storeUnitsForPickup = Array.isArray(activeStoreCompany?.serviceUnits) ? activeStoreCompany.serviceUnits : [];
+    const resolvedPickupUnit = selectedPickupUnit || storeUnitsForPickup[0]?.name || (activeStoreCompany?.name || 'Balcão da Loja');
+    const resolvedStoreCnpj = activeStoreCompany?.cnpj || activeCust.cnpj || '';
+
     const deal = stripUndefined({
       id: dealId,
       client: activeCust.name || 'Cliente',
       phone: activeCust.phone || '',
-      salesperson: activeCart[0].salesperson || 'Vitrine Web',
-      title: hasServiceOrder ? `Agendamento / OS ${osNumber} (${activeMethod})` : `Pedido pelo Site (${activeMethod})`,
+      salesperson: activeCart[0].salesperson || 'Loja Online',
+      title: hasServiceOrder
+        ? `Agendamento / OS ${osNumber} (${activeMethod})`
+        : isPickupFinal
+          ? `Retirada na Loja (${activeMethod})`
+          : `Pedido pelo Site (${activeMethod})`,
       value: total,
       products: activeCart.map(c => ({
+        id: c.id || '',
         sku: c.sku,
         name: c.name,
         quantity: c.cartQuantity,
@@ -2590,16 +2625,20 @@ function App() {
       })),
       status: 'Ganho',
       date: new Date().toISOString(),
-      companyCnpj: activeCust.cnpj || '',
+      companyCnpj: resolvedStoreCnpj,
       customerUid: activeCust.uid || auth.currentUser?.uid || '',
       customerEmail: activeCust.email || '',
       customerCpf: activeCust.cpfMasked || maskCpfLocal(activeCust.cpf) || '',
       cpfEncrypted: activeCust.cpfEncrypted || '',
-      address: [activeCust.address, activeCust.neighborhood, activeCust.city, activeCust.state, activeCust.zip].filter(Boolean).join(', '),
+      fulfillmentType: isPickupFinal ? 'retirada' : 'entrega',
+      pickupUnit: isPickupFinal ? resolvedPickupUnit : '',
+      address: isPickupFinal
+        ? `Retirada na Loja — ${resolvedPickupUnit}`
+        : [activeCust.address, activeCust.neighborhood, activeCust.city, activeCust.state, activeCust.zip].filter(Boolean).join(', '),
       source: 'vitrine',
       viewedByAdmin: false,
       messages: [],
-      shippingStatus: hasServiceOrder ? 'Agendado (OS Aberta)' : 'Recebido',
+      shippingStatus: hasServiceOrder ? 'Agendado (OS Aberta)' : (isPickupFinal ? 'Retirada na Loja (Separando)' : 'Recebido'),
       paymentMethod: activeMethod,
       paymentProvider: override?.provider || 'MercadoPago',
       mpPaymentId: override?.mpPaymentId ? String(override.mpPaymentId) : '',
@@ -2628,7 +2667,7 @@ function App() {
             id: `OS-${deal.id}`,
             osNumber,
             dealId: deal.id,
-            companyCnpj: activeCust.cnpj || '',
+            companyCnpj: resolvedStoreCnpj,
             origin: 'Loja Online',
             status: 'Agendada',
             paymentMethod: activeMethod,
@@ -3759,7 +3798,7 @@ function App() {
         <div className="loja-app-topbar">
           <div className="loja-app-topbar-row">
             <div className="loja-app-brand">
-              <img src={logo} alt="GESTE Loja" className="loja-app-logo" />
+              <img src={activeStoreCompany?.logoUrl || logo} alt={activeStoreCompany?.name || 'Loja'} className="loja-app-logo" />
               <div className="loja-app-brand-titles">
                 <span className="loja-app-title">
                   {activeTab === 'conta'
@@ -3772,9 +3811,9 @@ function App() {
                           ? 'Favoritos'
                           : activeTab === 'sugestoes'
                             ? 'Sugestões'
-                            : (companies.find(c => c.cnpj === customerInfo?.cnpj)?.name || 'GESTE Loja')}
+                            : (activeStoreCompany?.name || companies.find(c => c.cnpj === customerInfo?.cnpj)?.name || 'GESTE Loja')}
                 </span>
-                <span className="loja-app-sub">GESTE Loja</span>
+                <span className="loja-app-sub">{activeStoreCompany?.allowDelivery === false ? 'Retirada na Loja' : 'Loja Oficial'}</span>
               </div>
             </div>
 
@@ -3858,8 +3897,19 @@ function App() {
       <header className="header glass-panel main-top-header site-only-header" style={{ position: 'relative', zIndex: 100, padding: '1rem 5%' }}>
         <div className="top-header-row" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', width: '100%', gap: '1rem', flexWrap: 'wrap' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
-            <img src={logo} alt="Logo" style={{ height: '40px', width: '40px', borderRadius: '8px', objectFit: 'cover' }} />
-            <h1 className="header-title" style={{ margin: 0, fontSize: '1.5rem', color: '#333', fontWeight: 'bold' }}>PRODUTOS</h1>
+            <img
+              src={activeStoreCompany?.logoUrl || logo}
+              alt={activeStoreCompany?.name || 'Logo da Loja'}
+              style={{ height: '44px', width: '44px', borderRadius: '10px', objectFit: 'cover', border: '1px solid rgba(0,0,0,0.08)', background: '#fff' }}
+            />
+            <div style={{ display: 'flex', flexDirection: 'column' }}>
+              <h1 className="header-title" style={{ margin: 0, fontSize: '1.25rem', color: '#111827', fontWeight: 800, lineHeight: 1.15 }}>
+                {activeStoreCompany?.name || companies.find(c => c.cnpj === customerInfo?.cnpj)?.name || 'PRODUTOS'}
+              </h1>
+              <span style={{ fontSize: '0.72rem', color: '#64748b', fontWeight: 600 }}>
+                {activeStoreCompany?.allowDelivery === false ? 'Catálogo Online · Retirada na Loja' : 'Loja Online Oficial'}
+              </span>
+            </div>
           </div>
 
           <div className="search-wrapper-container main-search-bar" style={{ display: 'flex', alignItems: 'center', flex: 1, position: 'relative', margin: '0 1rem' }}>
@@ -4678,14 +4728,17 @@ function App() {
 
       {/* Modal de Quantidade */}
       {purchaseItem && (
-        <div className="modal-overlay" style={{ zIndex: 1000 }}>
-          <div className="modal-content glass-panel" style={{ maxWidth: '400px' }}>
+        <div className="modal-overlay" style={{ zIndex: 1000 }} onClick={() => setPurchaseItem(null)}>
+          <div className="modal-content glass-panel" style={{ maxWidth: '420px' }} onClick={(e) => e.stopPropagation()}>
             <div className="modal-header">
-              <h2>Quantidade: {purchaseItem.name}</h2>
+              <h2 style={{ fontSize: '1.1rem', margin: 0 }}>Escolha a Quantidade</h2>
               <button className="close-btn" onClick={() => setPurchaseItem(null)}>×</button>
             </div>
-            <div className="form-group" style={{ marginBottom: '1.5rem', textAlign: 'center' }}>
-              <label>Estoque disponível: {purchaseItem.quantity}</label>
+            <div style={{ fontSize: '0.9rem', fontWeight: 700, color: '#1e293b', marginBottom: '0.9rem' }}>
+              {purchaseItem.name}
+            </div>
+            <div className="form-group" style={{ marginBottom: '1.1rem', textAlign: 'center' }}>
+              <label>Estoque disponível: <strong>{purchaseItem.quantity} un.</strong></label>
               <input 
                 type="number" 
                 min="1" 
@@ -4697,43 +4750,15 @@ function App() {
                   if (val < 1) val = 1;
                   setPurchaseQuantity(val);
                 }}
-                style={{ fontSize: '2rem', textAlign: 'center', padding: '1rem', width: '100px', margin: '0 auto', display: 'block' }}
+                style={{ fontSize: '1.8rem', textAlign: 'center', padding: '0.75rem', width: '110px', margin: '0.4rem auto 0', display: 'block', borderRadius: '10px' }}
               />
             </div>
-            <div className="form-group" style={{ marginBottom: '1.5rem' }}>
-              <label>Quem está lhe atendendo?</label>
-              <div style={{ display: 'flex', gap: '0.5rem' }}>
-                <select 
-                  value={selectedSalesperson} 
-                  onChange={e => setSelectedSalesperson(e.target.value)} 
-                  required
-                  style={{ flex: 1, padding: '0.75rem', borderRadius: '0.5rem', border: '1px solid var(--glass-border)' }}
-                >
-                  <option value="">Selecione o vendedor...</option>
-                  {users.filter(u => u.role === 'Vendedor').map((seller, idx) => (
-                    <option key={idx} value={seller.name}>{seller.name}</option>
-                  ))}
-                </select>
-                {selectedSalesperson && (
-                  <button 
-                    className="btn-secondary" 
-                    onClick={() => setViewingProfile(users.find(u => u.name === selectedSalesperson))}
-                    title="Ver Perfil do Vendedor"
-                    style={{ padding: '0.75rem', height: 'auto' }}
-                  >
-                    Ver Perfil
-                  </button>
-                )}
-              </div>
-              {selectedSalesperson && (
-                <div style={{ marginTop: '0.75rem', padding: '0.75rem', background: 'rgba(255, 146, 28, 0.1)', color: '#ff921c', borderRadius: '8px', fontSize: '0.9rem', display: 'flex', alignItems: 'center', gap: '0.5rem', fontWeight: '500' }}>
-                  Por favor, fale com o vendedor {selectedSalesperson} antes de finalizar a compra.
-                </div>
-              )}
+            <div style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: '10px', padding: '0.75rem 0.9rem', marginBottom: '1.1rem', fontSize: '0.8rem', color: '#475569', lineHeight: 1.45 }}>
+              Compra 100% direta pela loja! Ficou com alguma dúvida sobre compatibilidade ou aplicação? Pergunte diretamente na página do anúncio ou fale com a equipe em <strong>Suporte</strong>.
             </div>
             <div className="form-actions" style={{ justifyContent: 'center' }}>
               <button type="button" className="btn-secondary" onClick={() => setPurchaseItem(null)}>Cancelar</button>
-              <button type="button" className="btn-primary" onClick={confirmAddToCart} disabled={!selectedSalesperson}>Adicionar ao Carrinho</button>
+              <button type="button" className="btn-primary" onClick={confirmAddToCart}>Adicionar ao Carrinho</button>
             </div>
           </div>
         </div>
@@ -5016,6 +5041,74 @@ function App() {
                         />
                       </div>
                     )}
+
+                    {/* Forma de Recebimento: Entrega ou Retirada na Loja */}
+                    {(() => {
+                      const canDeliver = activeStoreCompany?.allowDelivery !== false;
+                      const canPickup = activeStoreCompany?.allowPickup !== false;
+                      const activeMode = (!canDeliver && canPickup) ? 'retirada' : (canPickup && fulfillmentType === 'retirada' ? 'retirada' : 'entrega');
+                      const units = Array.isArray(activeStoreCompany?.serviceUnits) ? activeStoreCompany.serviceUnits : [];
+                      return (
+                        <div className="loja-cart-section-card">
+                          <div style={{ fontWeight: 700, fontSize: '0.86rem', color: '#0f172a', marginBottom: '0.6rem', display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
+                            <MapPin size={16} color="#FF921C" /> Como deseja receber seu pedido?
+                          </div>
+                          {canDeliver && canPickup ? (
+                            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.6rem', marginBottom: activeMode === 'retirada' ? '0.65rem' : 0 }}>
+                              <button
+                                type="button"
+                                onClick={() => setFulfillmentType('entrega')}
+                                style={{
+                                  padding: '0.7rem 0.65rem', borderRadius: '11px', textAlign: 'left', cursor: 'pointer',
+                                  border: activeMode === 'entrega' ? '2px solid #FF921C' : '1px solid #e2e8f0',
+                                  background: activeMode === 'entrega' ? '#fff7ed' : '#ffffff',
+                                }}
+                              >
+                                <div style={{ fontWeight: 800, fontSize: '0.84rem', color: activeMode === 'entrega' ? '#c2410c' : '#0f172a' }}>Receber em Casa</div>
+                                <div style={{ fontSize: '0.71rem', color: '#64748b', marginTop: '2px' }}>Entrega no endereço</div>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setFulfillmentType('retirada')}
+                                style={{
+                                  padding: '0.7rem 0.65rem', borderRadius: '11px', textAlign: 'left', cursor: 'pointer',
+                                  border: activeMode === 'retirada' ? '2px solid #16a34a' : '1px solid #e2e8f0',
+                                  background: activeMode === 'retirada' ? '#f0fdf4' : '#ffffff',
+                                }}
+                              >
+                                <div style={{ fontWeight: 800, fontSize: '0.84rem', color: activeMode === 'retirada' ? '#15803d' : '#0f172a' }}>Retirar na Loja</div>
+                                <div style={{ fontSize: '0.71rem', color: '#15803d', fontWeight: 700, marginTop: '2px' }}>Grátis · No balcão</div>
+                              </button>
+                            </div>
+                          ) : null}
+
+                          {activeMode === 'retirada' && (
+                            <div style={{ background: '#f0fdf4', border: '1px solid #bbf7d0', borderRadius: '10px', padding: '0.75rem 0.85rem', fontSize: '0.78rem', color: '#166534' }}>
+                              <div style={{ fontWeight: 800, marginBottom: '0.35rem' }}>
+                                {!canDeliver ? 'Esta loja opera com Retirada Presencial no Balcão (Grátis)' : 'Retirada Gratuita na Loja'}
+                              </div>
+                              {units.length > 0 && (
+                                <div style={{ marginBottom: '0.45rem' }}>
+                                  <label style={{ display: 'block', fontSize: '0.72rem', fontWeight: 700, marginBottom: '0.2rem' }}>Escolha a unidade para retirada:</label>
+                                  <select
+                                    value={selectedPickupUnit || units[0]?.name || ''}
+                                    onChange={(e) => setSelectedPickupUnit(e.target.value)}
+                                    style={{ width: '100%', padding: '0.48rem 0.6rem', borderRadius: '8px', border: '1px solid #86efac', background: '#ffffff', fontSize: '0.8rem' }}
+                                  >
+                                    {units.map((u, idx) => (
+                                      <option key={idx} value={u.name}>{u.name}{u.address ? ` — ${u.address}` : ''}</option>
+                                    ))}
+                                  </select>
+                                </div>
+                              )}
+                              <div style={{ lineHeight: 1.4 }}>
+                                {activeStoreCompany?.pickupInstructions || 'Finalize seu pedido online e retire diretamente no balcão apresentando o número do pedido.'}
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
 
                     {/* Forma de Pagamento */}
                     <div className="loja-cart-section-card">
@@ -6338,7 +6431,13 @@ function App() {
                 <p style={{ margin: '0 0 0.25rem 0', color: 'var(--text-secondary)', fontSize: '0.9rem' }}>SKU: {viewingProduct.sku}</p>
                 <p style={{ margin: '0 0 0.25rem 0', color: 'var(--text-secondary)', fontSize: '0.9rem' }}>Categoria: {viewingProduct.category || 'Outros'}</p>
                 <p style={{ margin: '0 0 0.25rem 0', color: 'var(--text-secondary)', fontSize: '0.9rem' }}>Vendas: {viewingProduct.sold || 0} vendidos</p>
-                <p style={{ margin: '0 0 0.25rem 0', color: '#3483fa', fontSize: '0.9rem', fontWeight: '500' }}>Chegará em até {viewingProduct.deliveryDays || 3} dias</p>
+                <p style={{ margin: '0 0 0.25rem 0', color: activeStoreCompany?.allowDelivery === false ? '#15803d' : '#3483fa', fontSize: '0.9rem', fontWeight: '600' }}>
+                  {activeStoreCompany?.allowDelivery === false
+                    ? 'Retirada gratuita na loja (balcão)'
+                    : activeStoreCompany?.allowPickup !== false
+                      ? `Entrega em até ${viewingProduct.deliveryDays || 3} dias · ou Retirada Grátis na Loja`
+                      : `Chegará em até ${viewingProduct.deliveryDays || 3} dias`}
+                </p>
                 <p style={{ margin: '0 0 0.25rem 0', color: 'var(--text-secondary)', fontSize: '0.9rem' }}>Em estoque: <span style={{ fontWeight: 'bold', color: 'var(--text-primary)' }}>{viewingProduct.quantity} und</span></p>
                 
                 <div style={{ margin: '1rem 0 0 0', fontSize: '1.8rem', fontWeight: 'bold', color: viewingProduct.isOffer ? 'var(--danger)' : 'var(--primary-color)' }}>
@@ -6451,6 +6550,109 @@ function App() {
                 )}
               </div>
             )}
+
+            {/* Perguntas e Respostas no Anúncio (Estilo Mercado Livre) */}
+            <div style={{ borderTop: '1px solid var(--glass-border)', paddingTop: '1.25rem', marginTop: '1.25rem' }}>
+              <h3 style={{ margin: '0 0 0.35rem 0', color: 'var(--text-primary)' }}>Perguntas e Respostas</h3>
+              <p style={{ margin: '0 0 0.85rem 0', fontSize: '0.84rem', color: '#64748b' }}>
+                Tem alguma dúvida sobre aplicação, compatibilidade ou retirada? Pergunte direto para <strong>{activeStoreCompany?.name || 'a loja'}</strong> aqui no anúncio!
+              </p>
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  const qText = newProductQuestion.trim();
+                  if (!qText) return;
+                  if (!customerInfo) {
+                    alert('Faça login para enviar sua dúvida sobre este produto.');
+                    return;
+                  }
+                  setIsPostingQuestion(true);
+                  try {
+                    const nowIso = new Date().toISOString();
+                    const storeCnpj = activeStoreCompany?.cnpj || customerInfo.cnpj || '';
+                    await addDoc(collection(db, 'product_questions'), {
+                      companyCnpj: storeCnpj,
+                      productId: viewingProduct.id,
+                      productSku: viewingProduct.sku || '',
+                      productName: viewingProduct.name || '',
+                      customerUid: customerInfo.uid || auth.currentUser?.uid || '',
+                      customerName: customerInfo.name || 'Cliente',
+                      customerEmail: String(customerInfo.email || auth.currentUser?.email || '').trim().toLowerCase(),
+                      question: qText,
+                      answer: '',
+                      answeredBy: '',
+                      answeredAt: '',
+                      status: 'Pendente',
+                      createdAt: nowIso,
+                    });
+                    try {
+                      await addDoc(collection(db, 'admin_notifications'), {
+                        type: 'question',
+                        title: `Nova pergunta no anúncio: ${viewingProduct.name}`,
+                        body: `${customerInfo.name || 'Cliente'} perguntou: "${qText.slice(0, 120)}"`,
+                        companyCnpj: storeCnpj,
+                        productId: viewingProduct.id,
+                        createdAt: nowIso,
+                      });
+                    } catch {}
+                    setNewProductQuestion('');
+                    alert('Sua dúvida foi enviada para a loja! Assim que responderem, aparecerá aqui no anúncio.');
+                  } catch (qErr) {
+                    alert('Não foi possível enviar sua pergunta: ' + (qErr?.message || 'tente novamente.'));
+                  }
+                  setIsPostingQuestion(false);
+                }}
+                style={{ display: 'flex', gap: '0.5rem', marginBottom: '1rem', flexWrap: 'wrap' }}
+              >
+                <input
+                  type="text"
+                  placeholder="Ex: Serve na minha moto/carro? Posso retirar hoje?"
+                  value={newProductQuestion}
+                  onChange={(e) => setNewProductQuestion(e.target.value)}
+                  style={{ flex: '1 1 220px', padding: '0.68rem 0.9rem', borderRadius: '10px', border: '1px solid #cbd5e1', fontSize: '0.88rem' }}
+                />
+                <button type="submit" className="btn-primary" disabled={isPostingQuestion || !newProductQuestion.trim()} style={{ padding: '0.68rem 1.15rem', borderRadius: '10px', fontWeight: 700 }}>
+                  {isPostingQuestion ? 'Enviando...' : 'Perguntar'}
+                </button>
+              </form>
+
+              {(() => {
+                const currentUid = customerInfo?.uid || auth.currentUser?.uid || '';
+                const itemQuestions = productQuestions.filter(q =>
+                  (q.productId === viewingProduct.id || (q.productSku && q.productSku === viewingProduct.sku)) &&
+                  (q.answer || (currentUid && q.customerUid === currentUid) || (customerInfo?.email && q.customerEmail === customerInfo.email.toLowerCase()))
+                );
+                if (itemQuestions.length === 0) {
+                  return <p style={{ color: '#64748b', fontSize: '0.85rem', margin: 0 }}>Nenhuma pergunta ainda. Seja o primeiro a perguntar!</p>;
+                }
+                return (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
+                    {itemQuestions.map((q) => (
+                      <div key={q.id} style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: '10px', padding: '0.85rem 1rem' }}>
+                        <div style={{ fontSize: '0.88rem', color: '#0f172a', fontWeight: 600 }}>
+                          {q.question}
+                        </div>
+                        <div style={{ fontSize: '0.73rem', color: '#64748b', marginTop: '0.2rem' }}>
+                          Perguntado por {q.customerName || 'Cliente'} · {q.createdAt ? new Date(q.createdAt).toLocaleDateString('pt-BR') : ''}
+                        </div>
+                        {q.answer ? (
+                          <div style={{ marginTop: '0.55rem', paddingLeft: '0.75rem', borderLeft: '3px solid #f97316', fontSize: '0.85rem', color: '#334155', lineHeight: 1.45 }}>
+                            <div style={{ fontWeight: 700, fontSize: '0.74rem', color: '#c2410c', marginBottom: '0.15rem' }}>
+                              Resposta de {activeStoreCompany?.name || 'Loja'} · {q.answeredAt ? new Date(q.answeredAt).toLocaleDateString('pt-BR') : ''}
+                            </div>
+                            {q.answer}
+                          </div>
+                        ) : (
+                          <div style={{ marginTop: '0.45rem', fontSize: '0.76rem', color: '#b45309', fontWeight: 600 }}>
+                            Aguardando resposta da loja...
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                );
+              })()}
+            </div>
 
             <div style={{ borderTop: '1px solid var(--glass-border)', paddingTop: '1.5rem', marginTop: '1.25rem' }}>
               <h3 style={{ margin: '0 0 1rem 0', color: 'var(--text-primary)' }}>Opiniões do Produto</h3>
